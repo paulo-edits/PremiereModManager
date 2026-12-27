@@ -262,6 +262,8 @@ extern "system" {
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    pub fn GetDC(hWnd: HWND) -> HDC;
+    pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
 }
 
 #[repr(C)]

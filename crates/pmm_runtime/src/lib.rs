@@ -31,12 +31,20 @@ unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> H
     }
     mods::stack_profiler::IN_PAINT.store(true, Ordering::Relaxed);
     let orig: FnBeginPaint = std::mem::transmute(ORIG_BEGIN_PAINT.load(Ordering::Acquire));
-    orig(hwnd, ps)
+    let hdc = orig(hwnd, ps);
+    if !ps.is_null() {
+        let r = (*ps).rcPaint;
+        mods::drawbot_display_list::on_begin_paint(hwnd, r.right - r.left, r.bottom - r.top);
+    } else {
+        mods::drawbot_display_list::on_begin_paint(hwnd, 0, 0);
+    }
+    hdc
 }
 
 unsafe extern "system" fn hook_EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL {
     let orig: FnEndPaint = std::mem::transmute(ORIG_END_PAINT.load(Ordering::Acquire));
     let ret = orig(hwnd, ps);
+    mods::drawbot_display_list::on_end_paint();
     mods::gpu_timeline::on_end_paint(hwnd);
     mods::stack_profiler::IN_PAINT.store(false, Ordering::Relaxed);
     mods::stack_profiler::CURRENT_PAINT_START_QPC.store(0, Ordering::Relaxed);

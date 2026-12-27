@@ -1,5 +1,6 @@
 pub mod d2d_bitmap_pool;
 pub mod display_cache;
+pub mod drawbot_display_list;
 pub mod gpu_timeline;
 pub mod redraw_coalescer;
 pub mod smooth_timeline;
@@ -16,6 +17,7 @@ pub fn all_mods() -> Vec<Box<dyn Mod>> {
         Box::new(display_cache::DisplayCacheMod),
         Box::new(text_layout_cache::TextLayoutCacheMod),
         Box::new(d2d_bitmap_pool::D2DBitmapPoolMod),
+        Box::new(drawbot_display_list::DrawbotDisplayListMod),
         Box::new(gpu_timeline::GpuTimelineMod),
         Box::new(smooth_timeline::SmoothTimelineMod),
         Box::new(stack_profiler::StackProfilerMod),
