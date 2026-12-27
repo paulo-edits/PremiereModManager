@@ -76,12 +76,25 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
             mods::display_cache::invalidate_display_cache();
             mods::text_layout_cache::invalidate_text_layout_cache();
             mods::d2d_bitmap_pool::invalidate_bitmap_pool();
+            mods::drawbot_display_list::invalidate_pyramid();
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN => {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             mods::smooth_timeline::cancel_animations();
+            mods::drawbot_display_list::invalidate_pyramid();
+        }
+        WM_KEYDOWN => {
+            let vk = (*msg).wParam;
+            // Ignore modifier keys (Shift=0x10, Ctrl=0x11, Alt=0x12, L/R variants 0xA0..=0xA5)
+            // so holding Alt/Shift while zooming/scrolling never cancels easing or wipes the GPU pyramid!
+            let is_mod = (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5);
+            if !is_mod {
+                mods::smooth_timeline::cancel_animations();
+                mods::drawbot_display_list::invalidate_pyramid();
+            }
         }
         WM_DESTROY => {
             mods::smooth_timeline::on_destroy();
+            mods::drawbot_display_list::invalidate_pyramid();
         }
         _ => {}
     }
@@ -92,6 +105,7 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
         mods::stack_profiler::record_ui_thread();
         mods::redraw_coalescer::mark_input_burst();
         mods::smooth_timeline::set_active_wheel_hwnd((*msg).hwnd);
+        mods::smooth_timeline::WHEEL_HANDLED_H_OR_Z.store(false, Ordering::Relaxed);
         mods::smooth_timeline::IN_WHEEL_DISPATCH.store(true, Ordering::Release);
         mods::stack_profiler::IN_WHEEL.store(true, Ordering::Relaxed);
         if mods::stack_profiler::is_enabled() {
@@ -108,6 +122,10 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
     if is_wheel {
         mods::smooth_timeline::IN_WHEEL_DISPATCH.store(false, Ordering::Release);
         mods::stack_profiler::IN_WHEEL.store(false, Ordering::Relaxed);
+        // If WM_MOUSEWHEEL didn't trigger horizontal scroll or zoom, it was a vertical track scroll -> invalidate pyramid!
+        if !mods::smooth_timeline::WHEEL_HANDLED_H_OR_Z.load(Ordering::Relaxed) {
+            mods::drawbot_display_list::invalidate_pyramid();
+        }
         if wheel_qpc != 0 {
             mods::stack_profiler::record_wheel_duration_qpc(wheel_qpc);
         }

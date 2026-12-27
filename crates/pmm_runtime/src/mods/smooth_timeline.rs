@@ -28,6 +28,7 @@ static TRAMP_SET_ZOOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_SET_VIEW_RANGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 pub static IN_WHEEL_DISPATCH: AtomicBool = AtomicBool::new(false);
+pub static WHEEL_HANDLED_H_OR_Z: AtomicBool = AtomicBool::new(false);
 static ACTIVE_WHEEL_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 pub fn set_active_wheel_hwnd(hwnd: HWND) {
@@ -162,6 +163,43 @@ pub fn cancel_animations() {
     }
 }
 
+unsafe fn drive_display_list_frame(
+    hwnd: HWND,
+    view: *mut c_void,
+    cur_start: f64,
+    cur_scale: f64,
+    target_start: f64,
+    target_scale: f64,
+    anchor_px: f64,
+) -> bool {
+    if !drawbot_display_list::is_enabled() {
+        return false;
+    }
+    if !view.is_null() && !hwnd.is_null() {
+        if let Some((cap_start, cap_scale)) = drawbot_display_list::compute_silent_precapture(
+            hwnd,
+            target_start,
+            target_scale,
+            anchor_px,
+        ) {
+            let tramp_p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
+            if !tramp_p.is_null() {
+                let tramp: FnSetViewRange = std::mem::transmute(tramp_p);
+                drawbot_display_list::set_silent_replay_pose(Some((cur_start, cur_scale)));
+                tramp(view, cap_start, cap_scale, 1, 1);
+                InvalidateRect(hwnd, null(), 0);
+                UpdateWindow(hwnd);
+                drawbot_display_list::set_silent_replay_pose(None);
+                if drawbot_display_list::take_silent_presented() {
+                    return true;
+                }
+                return drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale);
+            }
+        }
+    }
+    drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale)
+}
+
 unsafe extern "system" fn hook_SetZoomAroundPoint(
     this: *mut c_void,
     new_scale_ptr: *const f64,
@@ -177,6 +215,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         return;
     }
 
+    WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
     let target_scale = *new_scale_ptr;
     let anchor_raw = *anchor_ptr;
     let anchor_x = *(anchor_ptr as *const i32);
@@ -200,7 +239,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
     drawbot_display_list::set_timeline_hwnd(hwnd);
     let anchor_px = (anchor_x - header_w).max(0) as f64;
 
-    let step: Option<(f64, f64, bool)> = ANIM.with(|cell| {
+    let step: Option<(f64, f64, f64, f64, bool)> = ANIM.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.in_callback {
             return None;
@@ -230,19 +269,33 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         st.zoom_cur_start_tick = (st.zoom_cur_start_tick + delta_ticks).max(0.0);
         st.zoom_cur_log = next_log;
 
+        let dest_scale = st.zoom_target_log.exp();
+        let dest_delta = anchor_px * (next_scale - dest_scale) * gpu_timeline::TICKS_PER_SEC;
+        let dest_start = (st.zoom_cur_start_tick + dest_delta).max(0.0);
+
         ensure_timer(&mut st);
         st.in_callback = true;
         Some((
             st.zoom_cur_start_tick,
             next_scale,
+            dest_start,
+            dest_scale,
             drawbot_display_list::is_enabled() || gpu_timeline::is_enabled(),
         ))
     });
 
-    if let Some((next_tick, next_scale, try_gpu)) = step {
+    if let Some((next_tick, next_scale, dest_start, dest_scale, try_gpu)) = step {
         let rendered = if try_gpu {
             if drawbot_display_list::is_enabled() {
-                drawbot_display_list::replay_gpu_frame(hwnd, next_tick, next_scale)
+                drive_display_list_frame(
+                    hwnd,
+                    this,
+                    next_tick,
+                    next_scale,
+                    dest_start,
+                    dest_scale,
+                    anchor_px,
+                )
             } else {
                 gpu_timeline::render_gpu_frame(hwnd, next_tick, next_scale)
             }
@@ -285,6 +338,7 @@ unsafe extern "system" fn hook_SetViewRange(
         return;
     }
 
+    WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
     let cur_tick = *((this as *const u8).add(0x1C8) as *const i64);
     let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
 
@@ -302,7 +356,7 @@ unsafe extern "system" fn hook_SetViewRange(
     let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
     drawbot_display_list::set_timeline_hwnd(hwnd);
 
-    let step: Option<(f64, bool)> = ANIM.with(|cell| {
+    let step: Option<(f64, f64, bool)> = ANIM.with(|cell| {
         let mut st = cell.borrow_mut();
         if st.in_callback || st.zoom_active {
             return None;
@@ -329,14 +383,23 @@ unsafe extern "system" fn hook_SetViewRange(
         st.in_callback = true;
         Some((
             next.max(0.0),
+            st.scroll_target_tick.max(0.0),
             drawbot_display_list::is_enabled() || gpu_timeline::is_enabled(),
         ))
     });
 
-    if let Some((next_tick, try_gpu)) = step {
+    if let Some((next_tick, dest_tick, try_gpu)) = step {
         let rendered = if try_gpu {
             if drawbot_display_list::is_enabled() {
-                drawbot_display_list::replay_gpu_frame(hwnd, next_tick, zoom_scale)
+                drive_display_list_frame(
+                    hwnd,
+                    this,
+                    next_tick,
+                    zoom_scale,
+                    dest_tick,
+                    zoom_scale,
+                    0.0,
+                )
             } else {
                 gpu_timeline::render_gpu_frame(hwnd, next_tick, zoom_scale)
             }
@@ -361,7 +424,7 @@ unsafe extern "system" fn hook_SetViewRange(
 pub unsafe fn on_ui_timer_tick() {
     enum Step {
         None,
-        GpuRender(HWND, *mut c_void, f64, f64),
+        GpuRender(HWND, *mut c_void, f64, f64, f64, f64, f64),
         GpuCommit(*mut c_void, i64, f64),
         NativeZoom(*mut c_void, f64, i64),
         NativeScroll(*mut c_void, i64, f64),
@@ -378,9 +441,9 @@ pub unsafe fn on_ui_timer_tick() {
             .as_secs_f64()
             .clamp(0.004, 0.050);
         st.last_tick = now;
-        let alpha = 1.0 - (-22.0 * dt).exp();
+        let alpha = 1.0 - (-24.0 * dt).exp();
 
-        let idle_timeout = now.duration_since(st.last_input).as_millis() > 320;
+        let idle_timeout = now.duration_since(st.last_input).as_millis() > 210;
 
         if st.zoom_active {
             let diff = st.zoom_target_log - st.zoom_cur_log;
@@ -415,7 +478,19 @@ pub unsafe fn on_ui_timer_tick() {
                     st.gpu_active = false;
                     return Step::GpuCommit(v, st.zoom_cur_start_tick.round() as i64, next_scale);
                 }
-                return Step::GpuRender(hwnd, v, st.zoom_cur_start_tick, next_scale);
+                let dest_scale = st.zoom_target_log.exp();
+                let dest_delta =
+                    st.zoom_anchor_px * (next_scale - dest_scale) * gpu_timeline::TICKS_PER_SEC;
+                let dest_start = (st.zoom_cur_start_tick + dest_delta).max(0.0);
+                return Step::GpuRender(
+                    hwnd,
+                    v,
+                    st.zoom_cur_start_tick,
+                    next_scale,
+                    dest_start,
+                    dest_scale,
+                    st.zoom_anchor_px,
+                );
             }
             return Step::NativeZoom(v, next_scale, anchor);
         }
@@ -449,7 +524,15 @@ pub unsafe fn on_ui_timer_tick() {
                     st.gpu_active = false;
                     return Step::GpuCommit(v, next.round().max(0.0) as i64, sc);
                 }
-                return Step::GpuRender(hwnd, v, next.max(0.0), sc);
+                return Step::GpuRender(
+                    hwnd,
+                    v,
+                    next.max(0.0),
+                    sc,
+                    st.scroll_target_tick.max(0.0),
+                    sc,
+                    0.0,
+                );
             }
             return Step::NativeScroll(v, next.round().max(0.0) as i64, sc);
         }
@@ -466,19 +549,17 @@ pub unsafe fn on_ui_timer_tick() {
 
     match step {
         Step::None => {}
-        Step::GpuRender(hwnd, view, start_tick, scale) => {
+        Step::GpuRender(hwnd, view, start_tick, scale, dest_start, dest_scale, anchor_px) => {
             if drawbot_display_list::is_enabled() {
-                if drawbot_display_list::needs_refresh(start_tick, scale) && !view.is_null() {
-                    drawbot_display_list::mark_refresh_dispatched();
-                    let tramp: FnSetViewRange =
-                        std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
-                    tramp(view, start_tick.round().max(0.0) as i64, scale, 1, 1);
-                    if !hwnd.is_null() {
-                        InvalidateRect(hwnd, null(), 0);
-                    }
-                } else {
-                    drawbot_display_list::replay_gpu_frame(hwnd, start_tick, scale);
-                }
+                drive_display_list_frame(
+                    hwnd,
+                    view,
+                    start_tick,
+                    scale,
+                    dest_start,
+                    dest_scale,
+                    anchor_px,
+                );
             } else {
                 gpu_timeline::render_gpu_frame(hwnd, start_tick, scale);
             }
