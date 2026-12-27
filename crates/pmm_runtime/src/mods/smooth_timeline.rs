@@ -1,0 +1,519 @@
+#![allow(non_snake_case)]
+
+use crate::mods::gpu_timeline;
+use pmm_core::aob::scan_region;
+use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
+use pmm_core::win32::*;
+use pmm_core::{Mod, ModContext};
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::Instant;
+
+pub const EASE_TIMER_ID: usize = 0x504D_4D31; // "PMM1"
+
+// Unique 32-byte AOB signatures verified against Adobe Premiere Pro 2027 `.text`
+// (zero hardcoded RVAs — survives Premiere Pro updates!).
+const SIG_SET_ZOOM: &str =
+    "48 89 5C 24 10 56 57 41 56 48 83 EC 40 48 8B 81 B8 00 00 00 48 8B F1 48 81 C1 B8 00 00 00 49 8B";
+const SIG_SET_VIEW_RANGE: &str =
+    "48 89 5C 24 10 C5 FB 11 54 24 18 55 56 57 48 83 EC 50 41 0F B6 E9 48 8B DA 48 8B F9 80 B9 E8 01";
+
+type FnSetZoom = unsafe extern "system" fn(*mut c_void, *const f64, *const i64);
+type FnSetViewRange = unsafe extern "system" fn(*mut c_void, i64, f64, u8, u8);
+
+static TRAMP_SET_ZOOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAMP_SET_VIEW_RANGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+pub static IN_WHEEL_DISPATCH: AtomicBool = AtomicBool::new(false);
+static ACTIVE_WHEEL_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+pub fn set_active_wheel_hwnd(hwnd: HWND) {
+    ACTIVE_WHEEL_HWND.store(hwnd, Ordering::Release);
+    gpu_timeline::set_timeline_parent_hwnd(hwnd);
+}
+
+struct AnimState {
+    timer_hwnd: usize,
+    last_tick: Instant,
+    last_input: Instant,
+    gpu_active: bool,
+    zoom_active: bool,
+    zoom_view: usize,
+    zoom_cur_log: f64,
+    zoom_target_log: f64,
+    zoom_anchor_tick: i64,
+    zoom_anchor_px: f64,
+    zoom_cur_start_tick: f64,
+    scroll_active: bool,
+    scroll_view: usize,
+    scroll_cur_tick: f64,
+    scroll_target_tick: f64,
+    scroll_scale: f64,
+    in_callback: bool,
+}
+
+impl Default for AnimState {
+    fn default() -> Self {
+        Self {
+            timer_hwnd: 0,
+            last_tick: Instant::now(),
+            last_input: Instant::now(),
+            gpu_active: false,
+            zoom_active: false,
+            zoom_view: 0,
+            zoom_cur_log: 0.0,
+            zoom_target_log: 0.0,
+            zoom_anchor_tick: 0,
+            zoom_anchor_px: 0.0,
+            zoom_cur_start_tick: 0.0,
+            scroll_active: false,
+            scroll_view: 0,
+            scroll_cur_tick: 0.0,
+            scroll_target_tick: 0.0,
+            scroll_scale: 0.0,
+            in_callback: false,
+        }
+    }
+}
+
+thread_local! {
+    static ANIM: RefCell<AnimState> = RefCell::new(AnimState::default());
+}
+
+fn ensure_timer(st: &mut AnimState) {
+    let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            st.timer_hwnd = hwnd as usize;
+            st.last_tick = Instant::now();
+            st.last_input = Instant::now();
+            // 7 ms (~144 Hz) when GPU timeline is driving, 8 ms fallback
+            SetTimer(hwnd, EASE_TIMER_ID, 7, null());
+        }
+    }
+}
+
+pub fn on_destroy() {
+    ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.gpu_active = false;
+        st.zoom_active = false;
+        st.scroll_active = false;
+        st.zoom_view = 0;
+        st.scroll_view = 0;
+        st.timer_hwnd = 0;
+    });
+}
+
+pub fn cancel_animations() {
+    let commit: Option<(*mut c_void, i64, f64)> = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let out = if st.gpu_active {
+            if st.zoom_active && st.zoom_view != 0 {
+                Some((
+                    st.zoom_view as *mut c_void,
+                    st.zoom_cur_start_tick.round().max(0.0) as i64,
+                    st.zoom_cur_log.exp(),
+                ))
+            } else if st.scroll_active && st.scroll_view != 0 {
+                Some((
+                    st.scroll_view as *mut c_void,
+                    st.scroll_cur_tick.round().max(0.0) as i64,
+                    st.scroll_scale,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        st.gpu_active = false;
+        st.zoom_active = false;
+        st.scroll_active = false;
+        if st.timer_hwnd != 0 {
+            let h = st.timer_hwnd as HWND;
+            st.timer_hwnd = 0;
+            unsafe {
+                if IsWindow(h) != 0 {
+                    KillTimer(h, EASE_TIMER_ID);
+                }
+            }
+        }
+        out
+    });
+
+    unsafe {
+        if let Some((view, tick, scale)) = commit {
+            let p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
+            if !p.is_null() {
+                let tramp: FnSetViewRange = std::mem::transmute(p);
+                ANIM.with(|c| c.borrow_mut().in_callback = true);
+                tramp(view, tick, scale, 1, 1);
+                ANIM.with(|c| c.borrow_mut().in_callback = false);
+            }
+        }
+        // Always-On Mode: keep GPU timeline visible and flicker-free via WS_CLIPCHILDREN!
+    }
+}
+
+unsafe extern "system" fn hook_SetZoomAroundPoint(
+    this: *mut c_void,
+    new_scale_ptr: *const f64,
+    anchor_ptr: *const i64,
+) {
+    let tramp: FnSetZoom = std::mem::transmute(TRAMP_SET_ZOOM.load(Ordering::Acquire));
+    if this.is_null()
+        || new_scale_ptr.is_null()
+        || anchor_ptr.is_null()
+        || !IN_WHEEL_DISPATCH.load(Ordering::Relaxed)
+    {
+        tramp(this, new_scale_ptr, anchor_ptr);
+        return;
+    }
+
+    let target_scale = *new_scale_ptr;
+    let anchor_raw = *anchor_ptr;
+    let anchor_x = *(anchor_ptr as *const i32);
+    let cur_start_tick = *((this as *const u8).add(0x1C8) as *const i64);
+    let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
+    let header_w = *((this as *const u8).add(0x1A8) as *const i32);
+
+    gpu_timeline::notify_view_state(this, cur_start_tick, cur_scale);
+
+    if !(target_scale > 0.0
+        && target_scale.is_finite()
+        && cur_scale > 0.0
+        && cur_scale.is_finite())
+    {
+        tramp(this, new_scale_ptr, anchor_ptr);
+        return;
+    }
+
+    let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
+    let anchor_px = (anchor_x - header_w).max(0) as f64;
+
+    let step: Option<(f64, f64, bool)> = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.in_callback {
+            return None;
+        }
+        let log_delta = (target_scale / cur_scale).ln();
+        if log_delta.abs() < 0.005 {
+            return None;
+        }
+        if st.zoom_active && st.zoom_view == this as usize {
+            st.zoom_target_log = (st.zoom_target_log + log_delta)
+                .clamp(st.zoom_cur_log - 4.0, st.zoom_cur_log + 4.0);
+        } else {
+            st.zoom_active = true;
+            st.zoom_view = this as usize;
+            st.zoom_cur_log = cur_scale.ln();
+            st.zoom_target_log = target_scale.ln();
+            st.zoom_cur_start_tick = cur_start_tick as f64;
+        }
+        st.zoom_anchor_tick = anchor_raw;
+        st.zoom_anchor_px = anchor_px;
+        st.scroll_active = false;
+
+        let prev_scale = st.zoom_cur_log.exp();
+        let next_log = st.zoom_cur_log + (st.zoom_target_log - st.zoom_cur_log) * 0.25;
+        let next_scale = next_log.exp();
+        let delta_ticks = anchor_px * (prev_scale - next_scale) * gpu_timeline::TICKS_PER_SEC;
+        st.zoom_cur_start_tick = (st.zoom_cur_start_tick + delta_ticks).max(0.0);
+        st.zoom_cur_log = next_log;
+
+        ensure_timer(&mut st);
+        st.in_callback = true;
+        Some((st.zoom_cur_start_tick, next_scale, gpu_timeline::is_enabled()))
+    });
+
+    if let Some((next_tick, next_scale, try_gpu)) = step {
+        if try_gpu && gpu_timeline::render_gpu_frame(hwnd, next_tick, next_scale) {
+            ANIM.with(|c| {
+                let mut st = c.borrow_mut();
+                st.gpu_active = true;
+                st.in_callback = false;
+            });
+            return;
+        }
+        tramp(this, &next_scale, &anchor_raw);
+        ANIM.with(|c| c.borrow_mut().in_callback = false);
+    } else {
+        tramp(this, new_scale_ptr, anchor_ptr);
+    }
+}
+
+unsafe extern "system" fn hook_SetViewRange(
+    this: *mut c_void,
+    start_tick: i64,
+    zoom_scale: f64,
+    notify: u8,
+    redraw: u8,
+) {
+    let tramp: FnSetViewRange = std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
+    if this.is_null() {
+        tramp(this, start_tick, zoom_scale, notify, redraw);
+        return;
+    }
+
+    gpu_timeline::notify_view_state(this, start_tick, zoom_scale);
+
+    if !IN_WHEEL_DISPATCH.load(Ordering::Relaxed) {
+        tramp(this, start_tick, zoom_scale, notify, redraw);
+        return;
+    }
+
+    let cur_tick = *((this as *const u8).add(0x1C8) as *const i64);
+    let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
+
+    if (zoom_scale - cur_scale).abs() > cur_scale.abs() * 1e-6 + 1e-12 {
+        tramp(this, start_tick, zoom_scale, notify, redraw);
+        return;
+    }
+
+    let delta_tick = start_tick.saturating_sub(cur_tick);
+    if delta_tick == 0 {
+        tramp(this, start_tick, zoom_scale, notify, redraw);
+        return;
+    }
+
+    let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
+
+    let step: Option<(f64, bool)> = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.in_callback || st.zoom_active {
+            return None;
+        }
+        if st.scroll_active && st.scroll_view == this as usize {
+            let cur_dir = st.scroll_target_tick - st.scroll_cur_tick;
+            if cur_dir != 0.0 && cur_dir.signum() != (delta_tick as f64).signum() {
+                st.scroll_cur_tick = cur_tick as f64;
+                st.scroll_target_tick = start_tick as f64;
+            } else {
+                st.scroll_target_tick = (st.scroll_target_tick + delta_tick as f64).max(0.0);
+            }
+        } else {
+            st.scroll_active = true;
+            st.scroll_view = this as usize;
+            st.scroll_cur_tick = cur_tick as f64;
+            st.scroll_target_tick = start_tick as f64;
+        }
+        st.scroll_scale = zoom_scale;
+
+        let next = st.scroll_cur_tick + (st.scroll_target_tick - st.scroll_cur_tick) * 0.25;
+        st.scroll_cur_tick = next;
+        ensure_timer(&mut st);
+        st.in_callback = true;
+        Some((next.max(0.0), gpu_timeline::is_enabled()))
+    });
+
+    if let Some((next_tick, try_gpu)) = step {
+        if try_gpu && gpu_timeline::render_gpu_frame(hwnd, next_tick, zoom_scale) {
+            ANIM.with(|c| {
+                let mut st = c.borrow_mut();
+                st.gpu_active = true;
+                st.in_callback = false;
+            });
+            return;
+        }
+        tramp(this, next_tick.round() as i64, zoom_scale, notify, redraw);
+        ANIM.with(|c| c.borrow_mut().in_callback = false);
+    } else {
+        tramp(this, start_tick, zoom_scale, notify, redraw);
+    }
+}
+
+pub unsafe fn on_ui_timer_tick() {
+    enum Step {
+        None,
+        GpuRender(HWND, f64, f64),
+        GpuCommit(*mut c_void, i64, f64),
+        NativeZoom(*mut c_void, f64, i64),
+        NativeScroll(*mut c_void, i64, f64),
+    }
+
+    let step = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.in_callback {
+            return Step::None;
+        }
+        let now = Instant::now();
+        let dt = now
+            .duration_since(st.last_tick)
+            .as_secs_f64()
+            .clamp(0.004, 0.050);
+        st.last_tick = now;
+        let alpha = 1.0 - (-18.0 * dt).exp();
+
+        let idle_timeout = now.duration_since(st.last_input).as_millis() > 450;
+
+        if st.zoom_active {
+            let diff = st.zoom_target_log - st.zoom_cur_log;
+            let prev_scale = st.zoom_cur_log.exp();
+            let done = diff.abs() < 0.004 || idle_timeout;
+            let next_log = if done {
+                st.zoom_active = false;
+                st.zoom_target_log
+            } else {
+                st.zoom_cur_log + diff * alpha
+            };
+            let next_scale = next_log.exp();
+            let delta_ticks =
+                st.zoom_anchor_px * (prev_scale - next_scale) * gpu_timeline::TICKS_PER_SEC;
+            st.zoom_cur_start_tick = (st.zoom_cur_start_tick + delta_ticks).max(0.0);
+            st.zoom_cur_log = next_log;
+
+            let v = st.zoom_view as *mut c_void;
+            let anchor = st.zoom_anchor_tick;
+            let hwnd = st.timer_hwnd as HWND;
+
+            if done && !st.scroll_active && st.timer_hwnd != 0 {
+                st.timer_hwnd = 0;
+                if IsWindow(hwnd) != 0 {
+                    KillTimer(hwnd, EASE_TIMER_ID);
+                }
+            }
+            st.in_callback = true;
+
+            if st.gpu_active {
+                if done {
+                    st.gpu_active = false;
+                    return Step::GpuCommit(v, st.zoom_cur_start_tick.round() as i64, next_scale);
+                }
+                return Step::GpuRender(hwnd, st.zoom_cur_start_tick, next_scale);
+            }
+            return Step::NativeZoom(v, next_scale, anchor);
+        }
+
+        if st.scroll_active {
+            let diff = st.scroll_target_tick - st.scroll_cur_tick;
+            let min_diff = (st.scroll_scale * gpu_timeline::TICKS_PER_SEC * 0.5).max(1000.0);
+            let done = diff.abs() < min_diff || idle_timeout;
+            let next = if done {
+                st.scroll_active = false;
+                st.scroll_target_tick
+            } else {
+                st.scroll_cur_tick + diff * alpha
+            };
+            st.scroll_cur_tick = next;
+
+            let v = st.scroll_view as *mut c_void;
+            let sc = st.scroll_scale;
+            let hwnd = st.timer_hwnd as HWND;
+
+            if done && st.timer_hwnd != 0 {
+                st.timer_hwnd = 0;
+                if IsWindow(hwnd) != 0 {
+                    KillTimer(hwnd, EASE_TIMER_ID);
+                }
+            }
+            st.in_callback = true;
+
+            if st.gpu_active {
+                if done {
+                    st.gpu_active = false;
+                    return Step::GpuCommit(v, next.round().max(0.0) as i64, sc);
+                }
+                return Step::GpuRender(hwnd, next.max(0.0), sc);
+            }
+            return Step::NativeScroll(v, next.round().max(0.0) as i64, sc);
+        }
+
+        if st.timer_hwnd != 0 {
+            let h = st.timer_hwnd as HWND;
+            st.timer_hwnd = 0;
+            if IsWindow(h) != 0 {
+                KillTimer(h, EASE_TIMER_ID);
+            }
+        }
+        Step::None
+    });
+
+    match step {
+        Step::None => {}
+        Step::GpuRender(hwnd, start_tick, scale) => {
+            gpu_timeline::render_gpu_frame(hwnd, start_tick, scale);
+            ANIM.with(|c| c.borrow_mut().in_callback = false);
+        }
+        Step::GpuCommit(view, start_tick, scale) => {
+            let tramp: FnSetViewRange =
+                std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
+            tramp(view, start_tick, scale, 1, 1);
+            // Always-On Mode: keep GPU timeline visible!
+            ANIM.with(|c| c.borrow_mut().in_callback = false);
+        }
+        Step::NativeZoom(view, scale, anchor) => {
+            let tramp: FnSetZoom = std::mem::transmute(TRAMP_SET_ZOOM.load(Ordering::Acquire));
+            tramp(view, &scale, &anchor);
+            ANIM.with(|c| c.borrow_mut().in_callback = false);
+        }
+        Step::NativeScroll(view, tick, scale) => {
+            let tramp: FnSetViewRange =
+                std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
+            tramp(view, tick, scale, 1, 1);
+            ANIM.with(|c| c.borrow_mut().in_callback = false);
+        }
+    }
+}
+
+pub struct SmoothTimelineMod;
+
+impl Mod for SmoothTimelineMod {
+    fn id(&self) -> &'static str {
+        "smooth_timeline"
+    }
+
+    fn name(&self) -> &'static str {
+        "Native Continuous Timeline Easing (AOB + GPU Accelerated)"
+    }
+
+    fn init(&self, ctx: &ModContext) -> Result<String, String> {
+        let Some((text_base, text_len)) = ctx.text_section else {
+            return Err("main module .text section not found".to_string());
+        };
+        unsafe {
+            timeBeginPeriod(1);
+            let page = alloc_trampoline_page();
+            if page.is_null() {
+                return Err("VirtualAlloc trampoline page failed".to_string());
+            }
+
+            let mut hooked = Vec::new();
+            if let Some(addr) = scan_region(text_base, text_len, SIG_SET_ZOOM) {
+                if install_inline_detour(
+                    addr,
+                    20,
+                    hook_SetZoomAroundPoint as *const c_void,
+                    page,
+                    &TRAMP_SET_ZOOM,
+                ) {
+                    let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
+                    hooked.push(format!("SetZoomAroundPoint(+0x{rva:X})"));
+                }
+            }
+            if let Some(addr) = scan_region(text_base, text_len, SIG_SET_VIEW_RANGE) {
+                if install_inline_detour(
+                    addr,
+                    14,
+                    hook_SetViewRange as *const c_void,
+                    page.add(128),
+                    &TRAMP_SET_VIEW_RANGE,
+                ) {
+                    let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
+                    hooked.push(format!("SetViewRange(+0x{rva:X})"));
+                }
+            }
+
+            if hooked.is_empty() {
+                Err("AOB signatures did not match this Premiere build".to_string())
+            } else {
+                Ok(hooked.join(", "))
+            }
+        }
+    }
+}

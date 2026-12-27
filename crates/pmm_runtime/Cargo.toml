@@ -1,0 +1,11 @@
+[package]
+name = "pmm_runtime"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "pmm_runtime"
+crate-type = ["cdylib"]
+
+[dependencies]
+pmm_core = { path = "../pmm_core" }

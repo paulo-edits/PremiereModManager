@@ -1,0 +1,11 @@
+[package]
+name = "pmm_cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "pmm"
+path = "src/main.rs"
+
+[dependencies]
+pmm_core = { path = "../pmm_core" }

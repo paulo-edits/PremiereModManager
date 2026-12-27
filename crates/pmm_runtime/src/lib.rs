@@ -1,0 +1,176 @@
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+mod mods;
+
+use pmm_core::pe::{get_text_section, hook_iat_main};
+use pmm_core::win32::*;
+use pmm_core::{log_line, set_base_dir, Config, ModContext};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::thread;
+
+static ORIG_DISPATCH_MESSAGE_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_BEGIN_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_END_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+type FnDispatchMessageW = unsafe extern "system" fn(*const MSG) -> LRESULT;
+type FnBeginPaint = unsafe extern "system" fn(HWND, *mut PAINTSTRUCT) -> HDC;
+type FnEndPaint = unsafe extern "system" fn(HWND, *const PAINTSTRUCT) -> BOOL;
+
+static PAINT_START_QPC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC {
+    mods::stack_profiler::record_ui_thread();
+    mods::gpu_timeline::on_begin_paint();
+    if mods::stack_profiler::is_enabled() {
+        let now = qpc_now();
+        PAINT_START_QPC.store(now, Ordering::Relaxed);
+        mods::stack_profiler::CURRENT_PAINT_START_QPC.store(now, Ordering::Relaxed);
+    }
+    mods::stack_profiler::IN_PAINT.store(true, Ordering::Relaxed);
+    let orig: FnBeginPaint = std::mem::transmute(ORIG_BEGIN_PAINT.load(Ordering::Acquire));
+    orig(hwnd, ps)
+}
+
+unsafe extern "system" fn hook_EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL {
+    let orig: FnEndPaint = std::mem::transmute(ORIG_END_PAINT.load(Ordering::Acquire));
+    let ret = orig(hwnd, ps);
+    mods::gpu_timeline::on_end_paint(hwnd);
+    mods::stack_profiler::IN_PAINT.store(false, Ordering::Relaxed);
+    mods::stack_profiler::CURRENT_PAINT_START_QPC.store(0, Ordering::Relaxed);
+    if mods::stack_profiler::is_enabled() {
+        let start = PAINT_START_QPC.swap(0, Ordering::Relaxed);
+        mods::stack_profiler::record_paint_duration_qpc(start);
+    }
+    ret
+}
+
+unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
+    let orig: FnDispatchMessageW =
+        std::mem::transmute(ORIG_DISPATCH_MESSAGE_W.load(Ordering::Acquire));
+    if msg.is_null() {
+        return orig(msg);
+    }
+    let kind = (*msg).message;
+
+    // 1. UI-thread smooth timeline animation tick
+    if kind == WM_TIMER && (*msg).wParam == mods::smooth_timeline::EASE_TIMER_ID {
+        mods::redraw_coalescer::mark_input_burst();
+        mods::smooth_timeline::on_ui_timer_tick();
+        return 0;
+    }
+
+    // 2. Clean invalidation / safety cancellation events
+    match kind {
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            mods::display_cache::invalidate_display_cache();
+            mods::text_layout_cache::invalidate_text_layout_cache();
+            mods::d2d_bitmap_pool::invalidate_bitmap_pool();
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN => {
+            mods::smooth_timeline::cancel_animations();
+        }
+        WM_DESTROY => {
+            mods::smooth_timeline::on_destroy();
+        }
+        _ => {}
+    }
+
+    // 3. Wheel dispatch tracking for smooth_timeline + redraw_coalescer + stack_profiler
+    let is_wheel = kind == WM_MOUSEWHEEL || kind == WM_MOUSEHWHEEL;
+    let wheel_qpc = if is_wheel {
+        mods::stack_profiler::record_ui_thread();
+        mods::redraw_coalescer::mark_input_burst();
+        mods::smooth_timeline::set_active_wheel_hwnd((*msg).hwnd);
+        mods::smooth_timeline::IN_WHEEL_DISPATCH.store(true, Ordering::Release);
+        mods::stack_profiler::IN_WHEEL.store(true, Ordering::Relaxed);
+        if mods::stack_profiler::is_enabled() {
+            qpc_now()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let ret = orig(msg);
+
+    if is_wheel {
+        mods::smooth_timeline::IN_WHEEL_DISPATCH.store(false, Ordering::Release);
+        mods::stack_profiler::IN_WHEEL.store(false, Ordering::Relaxed);
+        if wheel_qpc != 0 {
+            mods::stack_profiler::record_wheel_duration_qpc(wheel_qpc);
+        }
+    }
+    ret
+}
+
+unsafe fn bootstrap(dll_mod: HMODULE) {
+    let mut buf = [0u16; 1024];
+    let len = GetModuleFileNameW(dll_mod, buf.as_mut_ptr(), buf.len() as DWORD);
+    let base_dir = if len > 0 {
+        let p = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
+        p.parent().map(|d| d.to_path_buf()).unwrap_or_default()
+    } else {
+        PathBuf::new()
+    };
+    set_base_dir(base_dir.clone());
+    log_line("core", "=== PremiereModManager Runtime v0.1 attached ===");
+
+    // Core message-loop & paint hooks shared across all mods
+    hook_iat_main(
+        "USER32.dll",
+        "DispatchMessageW",
+        hook_DispatchMessageW as *mut c_void,
+        &ORIG_DISPATCH_MESSAGE_W,
+    );
+    hook_iat_main(
+        "USER32.dll",
+        "BeginPaint",
+        hook_BeginPaint as *mut c_void,
+        &ORIG_BEGIN_PAINT,
+    );
+    hook_iat_main(
+        "USER32.dll",
+        "EndPaint",
+        hook_EndPaint as *mut c_void,
+        &ORIG_END_PAINT,
+    );
+
+    let cfg = Config::load(&base_dir.join("pmm_config.ini"));
+    let main_mod = GetModuleHandleW(null()) as *const u8;
+    let ctx = ModContext {
+        dll_module: dll_mod,
+        main_module: main_mod,
+        text_section: get_text_section(main_mod),
+        config: cfg,
+    };
+
+    for m in mods::all_mods() {
+        let enabled = ctx.config.get_bool(m.id(), m.default_enabled());
+        if !enabled {
+            log_line(m.id(), &format!("SKIPPED (disabled in pmm_config.ini) — {}", m.name()));
+            continue;
+        }
+        match m.init(&ctx) {
+            Ok(info) => log_line(m.id(), &format!("LOADED — {} ({info})", m.name())),
+            Err(err) => log_line(m.id(), &format!("FAILED — {} ({err})", m.name())),
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(
+    hinst: HINSTANCE,
+    reason: DWORD,
+    _reserved: *mut c_void,
+) -> BOOL {
+    if reason == DLL_PROCESS_ATTACH {
+        DisableThreadLibraryCalls(hinst);
+        let h_usize = hinst as usize;
+        thread::spawn(move || bootstrap(h_usize as HMODULE));
+    }
+    1
+}
