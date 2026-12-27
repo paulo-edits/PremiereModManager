@@ -378,9 +378,9 @@ pub unsafe fn on_ui_timer_tick() {
             .as_secs_f64()
             .clamp(0.004, 0.050);
         st.last_tick = now;
-        let alpha = 1.0 - (-18.0 * dt).exp();
+        let alpha = 1.0 - (-22.0 * dt).exp();
 
-        let idle_timeout = now.duration_since(st.last_input).as_millis() > 450;
+        let idle_timeout = now.duration_since(st.last_input).as_millis() > 320;
 
         if st.zoom_active {
             let diff = st.zoom_target_log - st.zoom_cur_log;
@@ -469,6 +469,7 @@ pub unsafe fn on_ui_timer_tick() {
         Step::GpuRender(hwnd, view, start_tick, scale) => {
             if drawbot_display_list::is_enabled() {
                 if drawbot_display_list::needs_refresh(start_tick, scale) && !view.is_null() {
+                    drawbot_display_list::mark_refresh_dispatched();
                     let tramp: FnSetViewRange =
                         std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
                     tramp(view, start_tick.round().max(0.0) as i64, scale, 1, 1);

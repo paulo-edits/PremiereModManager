@@ -95,6 +95,8 @@ static REF_START_TICK: AtomicI64 = AtomicI64::new(0);
 static REF_ZOOM_SCALE_BITS: AtomicU64 = AtomicU64::new(0);
 static REF_HEADER_W: AtomicU32 = AtomicU32::new(260);
 static REPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+static LAST_REFRESH_QPC: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum RtKind {
@@ -162,10 +164,23 @@ pub fn is_enabled() -> bool {
 }
 
 /// Returns true if the current pan/zoom has drifted far enough from the captured Display List
-/// that Premiere should refresh it mid-gesture (prevents huge empty margins on deep zoom-out or long pan).
+/// that Premiere should refresh it mid-gesture (prevents huge empty margins on deep zoom-out or long pan),
+/// while guarding with REFRESH_PENDING so we NEVER spam SetViewRange every 8ms before WM_PAINT finishes!
 pub fn needs_refresh(start_tick: f64, zoom_scale: f64) -> bool {
     if !ENABLED.load(Ordering::Relaxed) || !(zoom_scale > 0.0 && zoom_scale.is_finite()) {
         return false;
+    }
+    if REFRESH_PENDING.load(Ordering::Acquire) {
+        // Safety timeout: if Premiere didn't paint within 200ms, allow retry
+        let mut freq: i64 = 1;
+        unsafe { QueryPerformanceFrequency(&mut freq) };
+        let elapsed_ms = (qpc_now().saturating_sub(LAST_REFRESH_QPC.load(Ordering::Relaxed)) as u128
+            * 1000)
+            / (freq.max(1) as u128);
+        if elapsed_ms < 200 {
+            return false;
+        }
+        REFRESH_PENDING.store(false, Ordering::Release);
     }
     CACHED_DL.with(|cell| {
         let guard = cell.borrow();
@@ -174,8 +189,13 @@ pub fn needs_refresh(start_tick: f64, zoom_scale: f64) -> bool {
         };
         let scale_x = dl.ref_zoom_scale / zoom_scale;
         let dx = (dl.ref_start_tick - start_tick) / (zoom_scale * TICKS_PER_SEC);
-        scale_x < 0.72 || scale_x > 1.65 || dx.abs() > 420.0
+        scale_x < 0.62 || scale_x > 1.95 || dx.abs() > 550.0
     })
+}
+
+pub fn mark_refresh_dispatched() {
+    LAST_REFRESH_QPC.store(qpc_now(), Ordering::Relaxed);
+    REFRESH_PENDING.store(true, Ordering::Release);
 }
 
 pub fn notify_view_state(timeline_view: *mut c_void, start_tick: i64, zoom_scale: f64) {
@@ -465,6 +485,7 @@ unsafe extern "system" fn hook_DcEndDraw(
     // Only accept/replace CACHED_DL if this BeginDraw..EndDraw pass actually drew the full timeline
     // (>= 40 FillPath calls). Prevents ruler-only or tiny partial passes from blanking out the tracks!
     if hr_close >= 0 && rec.draw_calls >= 40 {
+        REFRESH_PENDING.store(false, Ordering::Release);
         let hwnd = TIMELINE_HWND.load(Ordering::Acquire);
         CACHED_DL.with(|cell| {
             let first = cell.borrow().is_none();
@@ -564,7 +585,7 @@ pub unsafe fn replay_gpu_frame(hwnd: HWND, start_tick: f64, zoom_scale: f64) -> 
 
         let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         let hw = dl.header_w.clamp(80.0, w * 0.5);
-        let top_bar_h = 32.0f32;
+        let top_bar_h = 28.0f32;
         let sb = 26.0f32; // Exclude full right vertical scrollbar + bottom horizontal scrollbar + circular zoom handles
         let track_r = (w - sb).max(hw + 32.0);
         let track_b = (h - sb).max(top_bar_h + 32.0);
