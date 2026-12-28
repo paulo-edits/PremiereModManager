@@ -185,11 +185,55 @@
     overflow: hidden;
   }
   .mod-top {
-    padding: 20px;
+    padding: 18px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    cursor: pointer;
+    transition: background 0.14s ease;
+  }
+  .mod-top:hover { background: var(--card-hi); }
+  .mod-card-right {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-shrink: 0;
+  }
+  .mod-chev {
+    color: var(--faint);
+    font-size: 16px;
+    line-height: 1;
+    transition: color 0.14s ease, transform 0.14s ease;
+  }
+  .mod-top:hover .mod-chev { color: var(--text); transform: translateX(2px); }
+  .back-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 2px 0;
+    transition: color 0.12s ease;
+  }
+  .back-btn:hover { color: var(--text); }
+  .detail-head {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 20px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .detail-title {
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
   .mod-title-row {
     display: flex;
@@ -364,6 +408,14 @@
       <div id="modsList" style="display:flex;flex-direction:column;gap:14px;"></div>
     </section>
 
+    <!-- Mod Detail -->
+    <section class="view" id="view-detail">
+      <div>
+        <button type="button" class="back-btn" id="btnBackMods">← Voltar para Mods</button>
+      </div>
+      <div id="detailContent" style="display:flex;flex-direction:column;gap:18px;"></div>
+    </section>
+
     <!-- Atividade -->
     <section class="view" id="view-logs">
       <div class="row-head">
@@ -404,7 +456,7 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
-let state = { mods: [], status: {}, rawLogs: '', showRaw: false };
+let state = { mods: [], status: {}, rawLogs: '', showRaw: false, activeModId: null };
 
 const SETTING_LABELS = {
   smooth_144fps: 'Timeline Suave',
@@ -431,6 +483,83 @@ async function api(path, opts) {
   return res.json();
 }
 
+function openModDetail(id) {
+  state.activeModId = id;
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  $('#view-detail').classList.add('active');
+  renderDetail();
+}
+
+function backToMods() {
+  state.activeModId = null;
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  $('#view-mods').classList.add('active');
+  renderMods();
+}
+
+function renderDetail() {
+  const host = $('#detailContent');
+  const m = (state.mods || []).find(x => x.id === state.activeModId);
+  if (!m) {
+    backToMods();
+    return;
+  }
+  const entries = Object.entries(m.settings || {});
+  const byline = [m.version, m.author ? `por ${m.author}` : ''].filter(Boolean).join(' · ');
+  host.innerHTML = `
+    <div class="detail-head">
+      <div style="min-width:0;">
+        <div class="mod-title-row">
+          <span class="detail-title">${escapeHtml(m.name)}</span>
+          ${byline ? `<span class="mod-byline">${escapeHtml(byline)}</span>` : ''}
+        </div>
+        ${m.description ? `<p class="mod-desc">${escapeHtml(m.description)}</p>` : ''}
+      </div>
+      <label class="switch" style="margin-top:4px;">
+        <input type="checkbox" id="detailMainToggle" ${m.enabled ? 'checked' : ''} />
+        <span class="track"></span>
+      </label>
+    </div>
+    ${entries.length ? `
+      <div class="card ${m.enabled ? '' : 'is-off'}">
+        <div class="divider-list" style="border-top:0;">
+          ${entries.map(([k, v]) => `
+            <div class="list-row">
+              <span class="label">${escapeHtml(SETTING_LABELS[k] || k)}</span>
+              <label class="switch sm">
+                <input type="checkbox" data-detail-key="${escapeHtml(k)}" ${isTrue(v) ? 'checked' : ''} />
+                <span class="track"></span>
+              </label>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : `<div class="card" style="padding:20px;color:var(--muted);font-size:13px;">Este mod não possui opções individuais.</div>`}`;
+
+  $('#detailMainToggle').onchange = async (e) => {
+    await api('/api/mod/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: m.id, enabled: e.target.checked }),
+    });
+    toast(`${e.target.checked ? 'Mod ativado' : 'Mod desativado'} — reinicie o Premiere`);
+    refresh();
+  };
+
+  host.querySelectorAll('input[data-detail-key]').forEach(el => {
+    el.onchange = async () => {
+      const label = SETTING_LABELS[el.dataset.detailKey] || el.dataset.detailKey;
+      await api('/api/mod/setting', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: m.id, key: el.dataset.detailKey, value: String(el.checked) }),
+      });
+      toast(`${label}: ${el.checked ? 'ligado' : 'desligado'}`);
+      refresh();
+    };
+  });
+}
+
 function renderMods() {
   const list = $('#modsList');
   const mods = state.mods || [];
@@ -439,11 +568,10 @@ function renderMods() {
     return;
   }
   list.innerHTML = mods.map(m => {
-    const entries = Object.entries(m.settings || {});
     const byline = [m.version, m.author ? `por ${m.author}` : ''].filter(Boolean).join(' · ');
     return `
       <article class="card ${m.enabled ? '' : 'is-off'}">
-        <div class="mod-top">
+        <div class="mod-top" data-open="${escapeHtml(m.id)}">
           <div style="min-width:0;">
             <div class="mod-title-row">
               <span class="mod-title">${escapeHtml(m.name)}</span>
@@ -451,26 +579,20 @@ function renderMods() {
             </div>
             ${m.description ? `<p class="mod-desc">${escapeHtml(m.description)}</p>` : ''}
           </div>
-          <label class="switch" style="margin-top:2px;">
-            <input type="checkbox" data-toggle="${escapeHtml(m.id)}" ${m.enabled ? 'checked' : ''} />
-            <span class="track"></span>
-          </label>
-        </div>
-        ${entries.length ? `
-          <div class="divider-list">
-            ${entries.map(([k, v]) => `
-              <div class="list-row">
-                <span class="label">${escapeHtml(SETTING_LABELS[k] || k)}</span>
-                <label class="switch sm">
-                  <input type="checkbox" data-mod="${escapeHtml(m.id)}" data-key="${escapeHtml(k)}" ${isTrue(v) ? 'checked' : ''} />
-                  <span class="track"></span>
-                </label>
-              </div>
-            `).join('')}
+          <div class="mod-card-right">
+            <label class="switch" onclick="event.stopPropagation()">
+              <input type="checkbox" data-toggle="${escapeHtml(m.id)}" ${m.enabled ? 'checked' : ''} />
+              <span class="track"></span>
+            </label>
+            <span class="mod-chev" aria-hidden="true">›</span>
           </div>
-        ` : ''}
+        </div>
       </article>`;
   }).join('');
+
+  list.querySelectorAll('.mod-top[data-open]').forEach(el => {
+    el.onclick = () => openModDetail(el.dataset.open);
+  });
 
   list.querySelectorAll('input[data-toggle]').forEach(el => {
     el.onchange = async () => {
@@ -480,19 +602,6 @@ function renderMods() {
         body: JSON.stringify({ id: el.dataset.toggle, enabled: el.checked }),
       });
       toast(`${el.checked ? 'Mod ativado' : 'Mod desativado'} — reinicie o Premiere`);
-      refresh();
-    };
-  });
-
-  list.querySelectorAll('input[data-key]').forEach(el => {
-    el.onchange = async () => {
-      const label = SETTING_LABELS[el.dataset.key] || el.dataset.key;
-      await api('/api/mod/setting', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: el.dataset.mod, key: el.dataset.key, value: String(el.checked) }),
-      });
-      toast(`${label}: ${el.checked ? 'ligado' : 'desligado'}`);
       refresh();
     };
   });
@@ -562,7 +671,11 @@ async function refresh() {
   state.status = status;
   state.mods = mods;
   renderStatus();
-  renderMods();
+  if (state.activeModId) {
+    renderDetail();
+  } else {
+    renderMods();
+  }
 }
 
 async function refreshLogs() {
@@ -573,6 +686,7 @@ async function refreshLogs() {
 
 document.querySelectorAll('nav.tabs button').forEach(btn => {
   btn.onclick = () => {
+    state.activeModId = null;
     document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
     btn.classList.add('active');
@@ -580,6 +694,8 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
     if (btn.dataset.tab === 'logs') refreshLogs();
   };
 });
+
+$('#btnBackMods').onclick = backToMods;
 
 $('#btnToggleRaw').onclick = (e) => {
   state.showRaw = !state.showRaw;
