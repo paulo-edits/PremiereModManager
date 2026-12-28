@@ -115,21 +115,22 @@ pub fn invalidate_drawbot_caches() {
 /// Synchronously releases all cached D2D brushes/geometries on the UI thread before D2D teardown.
 pub unsafe fn release_all_now() {
     CACHE_GEN.fetch_add(1, Ordering::AcqRel);
-    TLS_BRUSH_CACHE.with(|cell| {
+    let _ = LAST_FAST_GEOM.try_with(|c| c.set(FastGeomKind::None));
+    let _ = TLS_BRUSH_CACHE.try_with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(c) = opt.as_mut() {
                 c.check_gen();
             }
         }
     });
-    TLS_GEOM_CACHE.with(|cell| {
+    let _ = TLS_GEOM_CACHE.try_with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(c) = opt.as_mut() {
                 c.check_gen();
             }
         }
     });
-    DUMMY_RECT_GEOM.with(|c| {
+    let _ = DUMMY_RECT_GEOM.try_with(|c| {
         let (_, p) = c.get();
         if p != 0 {
             com_release(p as *mut c_void);
@@ -215,7 +216,7 @@ unsafe extern "system" fn hook_RtFillGeometry(
     brush: *mut c_void,
     opacity_brush: *mut c_void,
 ) {
-    if opacity_brush.is_null() && !geom.is_null() && !brush.is_null() {
+    if !crate::is_shutting_down() && opacity_brush.is_null() && !geom.is_null() && !brush.is_null() {
         if let FastGeomKind::Rect(gptr, rect) = LAST_FAST_GEOM.with(|c| c.get()) {
             if gptr == geom as usize {
                 let vtbl = *(rt as *const *const *const c_void);
@@ -236,7 +237,7 @@ unsafe extern "system" fn hook_RtDrawGeometry(
     stroke_w: f32,
     stroke_style: *mut c_void,
 ) {
-    if !geom.is_null() && !brush.is_null() {
+    if !crate::is_shutting_down() && !geom.is_null() && !brush.is_null() {
         match LAST_FAST_GEOM.with(|c| c.get()) {
             FastGeomKind::Rect(gptr, rect) if gptr == geom as usize => {
                 let vtbl = *(rt as *const *const *const c_void);
@@ -266,7 +267,11 @@ unsafe extern "system" fn hook_RtDrawBitmap(
     src_rect: *const [f32; 4],
 ) {
     let orig: FnRtDrawBitmap = std::mem::transmute(ORIG_RT_DRAW_BITMAP.load(Ordering::Acquire));
-    if src_rect.is_null() && !dest_rect.is_null() && d2d_bitmap_pool::is_bucketed_bitmap(bitmap) {
+    if !crate::is_shutting_down()
+        && src_rect.is_null()
+        && !dest_rect.is_null()
+        && d2d_bitmap_pool::is_bucketed_bitmap(bitmap)
+    {
         let d = *dest_rect;
         let sub = [0.0f32, 0.0, (d[2] - d[0]).max(1.0), (d[3] - d[1]).max(1.0)];
         orig(rt, bitmap, dest_rect, opacity, interp_mode, &sub);
@@ -282,6 +287,10 @@ unsafe extern "system" fn hook_DrawImage(
     opacity: f32,
 ) {
     let tramp: FnDrawImage = std::mem::transmute(TRAMP_DRAW_IMAGE.load(Ordering::Acquire));
+    if crate::is_shutting_down() {
+        tramp(surface, image, pos, opacity);
+        return;
+    }
     if !surface.is_null() {
         let rt = *((surface as *const u8).add(0x60) as *const *mut c_void);
         if !rt.is_null() {
@@ -410,7 +419,7 @@ unsafe extern "system" fn hook_BrushGetOrCreate(
     let tramp: FnBrushGetOrCreate =
         std::mem::transmute(TRAMP_BRUSH_GET_OR_CREATE.load(Ordering::Acquire));
 
-    if os_brush.is_null() || out_brush.is_null() || rt_comptr_ptr.is_null() {
+    if crate::is_shutting_down() || os_brush.is_null() || out_brush.is_null() || rt_comptr_ptr.is_null() {
         return tramp(os_brush, out_brush, rt_comptr_ptr);
     }
     let rt_ptr = *rt_comptr_ptr;
@@ -608,6 +617,9 @@ unsafe extern "system" fn hook_BuildPathGeometry(
     let tramp: FnBuildPathGeometry =
         std::mem::transmute(TRAMP_BUILD_PATH_GEOMETRY.load(Ordering::Acquire));
 
+    if crate::is_shutting_down() {
+        return tramp(os_path, out_geom, fill_mode, closed);
+    }
     LAST_FAST_GEOM.with(|c| c.set(FastGeomKind::None));
 
     if os_path.is_null() || out_geom.is_null() {

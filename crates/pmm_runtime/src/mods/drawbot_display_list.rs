@@ -356,14 +356,22 @@ pub fn timeline_hwnd() -> HWND {
 pub unsafe fn release_all_now() {
     PYRAMID_GEN.fetch_add(1, Ordering::AcqRel);
     TIMELINE_VIEW_PTR.store(null_mut(), Ordering::Release);
-    SILENT_REPLAY_POSE.with(|p| *p.borrow_mut() = None);
-    ACTIVE_RECORD.with(|r| {
-        if let Some(old) = r.borrow_mut().take() {
-            com_release(old.cmd_list);
-            com_release(old.orig_target);
+    TIMELINE_HWND.store(null_mut(), Ordering::Release);
+    TIMELINE_DC.store(null_mut(), Ordering::Release);
+    let _ = SILENT_REPLAY_POSE.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = None;
         }
     });
-    PYRAMID.with(|cell| {
+    let _ = ACTIVE_RECORD.try_with(|r| {
+        if let Ok(mut g) = r.try_borrow_mut() {
+            if let Some(old) = g.take() {
+                com_release(old.cmd_list);
+                com_release(old.orig_target);
+            }
+        }
+    });
+    let _ = PYRAMID.try_with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(mut pyr) = opt.take() {
                 pyr.clear_tiles();
@@ -579,6 +587,10 @@ unsafe extern "system" fn hook_FillPath(
     fill_type: u32,
 ) {
     let tramp: FnFillPath = std::mem::transmute(TRAMP_FILL_PATH.load(Ordering::Acquire));
+    if crate::is_shutting_down() {
+        tramp(surface, brush, path, fill_type);
+        return;
+    }
 
     if !surface.is_null() {
         let paint_hwnd = CURRENT_PAINT_HWND.with(|h| *h.borrow());
@@ -610,7 +622,7 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
     let orig: FnDcBeginDraw = std::mem::transmute(ORIG_DC_BEGIN_DRAW.load(Ordering::Acquire));
     orig(dc);
 
-    if IN_REPLAY.with(|r| *r.borrow()) {
+    if crate::is_shutting_down() || IN_REPLAY.with(|r| *r.borrow()) {
         return;
     }
 
@@ -912,7 +924,7 @@ unsafe extern "system" fn hook_DcEndDraw(
         std::mem::transmute(ORIG_DC_BEGIN_DRAW.load(Ordering::Acquire));
     let orig_end: FnDcEndDraw = std::mem::transmute(ORIG_DC_END_DRAW.load(Ordering::Acquire));
 
-    if IN_REPLAY.with(|r| *r.borrow()) {
+    if crate::is_shutting_down() || IN_REPLAY.with(|r| *r.borrow()) {
         return orig_end(dc, tag1, tag2);
     }
 
@@ -1082,7 +1094,8 @@ unsafe extern "system" fn hook_DcEndDraw(
 
 /// Replays our Multi-Tile GPU Display-List Pyramid at 120–144 FPS with ZERO empty margins!
 pub unsafe fn replay_gpu_frame(hwnd: HWND, start_tick: f64, zoom_scale: f64) -> bool {
-    if !ENABLED.load(Ordering::Relaxed)
+    if crate::is_shutting_down()
+        || !ENABLED.load(Ordering::Relaxed)
         || hwnd.is_null()
         || !(zoom_scale > 0.0 && zoom_scale.is_finite())
     {

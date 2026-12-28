@@ -247,6 +247,8 @@ extern "system" {
         lpParam: *mut c_void,
     ) -> HWND;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn IsChild(hWndParent: HWND, hWnd: HWND) -> BOOL;
+    pub fn PostQuitMessage(nExitCode: i32);
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn SetWindowPos(
         hWnd: HWND,

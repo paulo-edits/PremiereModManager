@@ -93,7 +93,7 @@ pub fn invalidate_bitmap_pool() {
 /// Synchronously releases all held ID2D1Bitmap COM references on the UI thread before D2D teardown.
 pub unsafe fn release_all_now() {
     POOL_GEN.fetch_add(1, Ordering::AcqRel);
-    TLS_POOL.with(|cell| {
+    let _ = TLS_POOL.try_with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             pool.clear();
         }
@@ -507,7 +507,7 @@ unsafe extern "system" fn hook_CreateD2DBitmap(
     let tramp: FnCreateD2DBitmap =
         std::mem::transmute(TRAMP_CREATE_D2D_BITMAP.load(Ordering::Acquire));
 
-    if this.is_null() || out_bitmap.is_null() || rt_ptr.is_null() || (*rt_ptr).is_null() {
+    if crate::is_shutting_down() || this.is_null() || out_bitmap.is_null() || rt_ptr.is_null() || (*rt_ptr).is_null() {
         return tramp(this, out_bitmap, rt_ptr);
     }
 

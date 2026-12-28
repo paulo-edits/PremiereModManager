@@ -100,14 +100,24 @@ fn ensure_timer(st: &mut AnimState) {
 }
 
 pub fn on_destroy() {
-    ANIM.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.gpu_active = false;
-        st.zoom_active = false;
-        st.scroll_active = false;
-        st.zoom_view = 0;
-        st.scroll_view = 0;
-        st.timer_hwnd = 0;
+    ACTIVE_WHEEL_HWND.store(null_mut(), Ordering::Release);
+    let _ = ANIM.try_with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if st.timer_hwnd != 0 {
+                let h = st.timer_hwnd as HWND;
+                st.timer_hwnd = 0;
+                unsafe {
+                    if IsWindow(h) != 0 {
+                        KillTimer(h, EASE_TIMER_ID);
+                    }
+                }
+            }
+            st.gpu_active = false;
+            st.zoom_active = false;
+            st.scroll_active = false;
+            st.zoom_view = 0;
+            st.scroll_view = 0;
+        }
     });
 }
 
@@ -210,7 +220,8 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
     anchor_ptr: *const i64,
 ) {
     let tramp: FnSetZoom = std::mem::transmute(TRAMP_SET_ZOOM.load(Ordering::Acquire));
-    if this.is_null()
+    if crate::is_shutting_down()
+        || this.is_null()
         || new_scale_ptr.is_null()
         || anchor_ptr.is_null()
         || !IN_WHEEL_DISPATCH.load(Ordering::Relaxed)
@@ -333,7 +344,7 @@ unsafe extern "system" fn hook_SetViewRange(
     redraw: u8,
 ) {
     let tramp: FnSetViewRange = std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
-    if this.is_null() {
+    if crate::is_shutting_down() || this.is_null() {
         tramp(this, start_tick, zoom_scale, notify, redraw);
         return;
     }
@@ -433,6 +444,9 @@ unsafe extern "system" fn hook_SetViewRange(
 }
 
 pub unsafe fn on_ui_timer_tick() {
+    if crate::is_shutting_down() {
+        return;
+    }
     enum Step {
         None,
         GpuRender(HWND, *mut c_void, f64, f64, f64, f64, f64),

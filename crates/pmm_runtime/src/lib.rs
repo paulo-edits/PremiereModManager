@@ -2,22 +2,72 @@
 
 mod mods;
 
-use pmm_core::pe::{get_text_section, hook_iat_main};
+use pmm_core::pe::{get_text_section, hook_iat_all_modules, hook_iat_main};
 use pmm_core::win32::*;
 use pmm_core::{log_line, set_base_dir, Config, ModContext};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::thread;
 
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static ORIG_DISPATCH_MESSAGE_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_BEGIN_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_END_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_DESTROY_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_POST_QUIT_MESSAGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 type FnDispatchMessageW = unsafe extern "system" fn(*const MSG) -> LRESULT;
 type FnBeginPaint = unsafe extern "system" fn(HWND, *mut PAINTSTRUCT) -> HDC;
 type FnEndPaint = unsafe extern "system" fn(HWND, *const PAINTSTRUCT) -> BOOL;
+type FnDestroyWindow = unsafe extern "system" fn(HWND) -> BOOL;
+type FnPostQuitMessage = unsafe extern "system" fn(i32);
+
+#[inline]
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::Relaxed)
+}
+
+unsafe fn release_timeline_resources() {
+    mods::smooth_timeline::on_destroy();
+    mods::drawbot_display_list::release_all_now();
+    mods::d2d_bitmap_pool::release_all_now();
+    mods::drawbot_accel::release_all_now();
+    mods::text_layout_cache::release_all_now();
+}
+
+unsafe extern "system" fn hook_DestroyWindow(hwnd: HWND) -> BOOL {
+    if !hwnd.is_null() {
+        let tl = mods::drawbot_display_list::timeline_hwnd();
+        if !tl.is_null() && (hwnd == tl || IsChild(hwnd, tl) != 0) {
+            log_line(
+                "core",
+                &format!(
+                    "DestroyWindow({:p}) tearing down timeline_hwnd={:p} — releasing COM caches synchronously",
+                    hwnd, tl
+                ),
+            );
+            release_timeline_resources();
+        }
+    }
+    let orig: FnDestroyWindow = std::mem::transmute(ORIG_DESTROY_WINDOW.load(Ordering::Acquire));
+    orig(hwnd)
+}
+
+unsafe extern "system" fn hook_PostQuitMessage(exit_code: i32) {
+    if !SHUTTING_DOWN.swap(true, Ordering::AcqRel) {
+        log_line(
+            "core",
+            &format!("PostQuitMessage({exit_code}) — full synchronous teardown on UI thread"),
+        );
+        mods::redraw_coalescer::stop_flusher();
+        release_timeline_resources();
+    }
+    let orig: FnPostQuitMessage =
+        std::mem::transmute(ORIG_POST_QUIT_MESSAGE.load(Ordering::Acquire));
+    orig(exit_code);
+}
 
 static PAINT_START_QPC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -26,6 +76,10 @@ thread_local! {
 }
 
 unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC {
+    let orig: FnBeginPaint = std::mem::transmute(ORIG_BEGIN_PAINT.load(Ordering::Acquire));
+    if is_shutting_down() {
+        return orig(hwnd, ps);
+    }
     mods::stack_profiler::record_ui_thread();
     mods::gpu_timeline::on_begin_paint();
     if mods::stack_profiler::is_enabled() {
@@ -43,20 +97,21 @@ unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> H
         && !hwnd.is_null()
         && hwnd == mods::drawbot_display_list::timeline_hwnd()
     {
-        let rgn = SCRATCH_RGN.with(|c| {
-            let mut h = c.get();
-            if h.is_null() {
-                h = CreateRectRgn(0, 0, 0, 0);
-                c.set(h);
-            }
-            h
-        });
+        let rgn = SCRATCH_RGN
+            .try_with(|c| {
+                let mut h = c.get();
+                if h.is_null() {
+                    h = CreateRectRgn(0, 0, 0, 0);
+                    c.set(h);
+                }
+                h
+            })
+            .unwrap_or(null_mut());
         !rgn.is_null() && GetUpdateRgn(hwnd, rgn, 0) == 2 // SIMPLEREGION
     } else {
         false
     };
 
-    let orig: FnBeginPaint = std::mem::transmute(ORIG_BEGIN_PAINT.load(Ordering::Acquire));
     let hdc = orig(hwnd, ps);
     if !ps.is_null() {
         mods::drawbot_display_list::on_begin_paint(hwnd, (*ps).rcPaint, is_simple_rgn);
@@ -69,6 +124,9 @@ unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> H
 unsafe extern "system" fn hook_EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL {
     let orig: FnEndPaint = std::mem::transmute(ORIG_END_PAINT.load(Ordering::Acquire));
     let ret = orig(hwnd, ps);
+    if is_shutting_down() {
+        return ret;
+    }
     mods::drawbot_display_list::on_end_paint();
     mods::gpu_timeline::on_end_paint(hwnd);
     mods::stack_profiler::IN_PAINT.store(false, Ordering::Relaxed);
@@ -83,7 +141,7 @@ unsafe extern "system" fn hook_EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> B
 unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
     let orig: FnDispatchMessageW =
         std::mem::transmute(ORIG_DISPATCH_MESSAGE_W.load(Ordering::Acquire));
-    if msg.is_null() {
+    if msg.is_null() || is_shutting_down() {
         return orig(msg);
     }
     let kind = (*msg).message;
@@ -185,24 +243,60 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
     set_base_dir(base_dir.clone());
     log_line("core", "=== PremiereModManager Runtime v0.1 attached ===");
 
-    // Core message-loop & paint hooks shared across all mods
-    hook_iat_main(
+    // Core message-loop, paint & teardown hooks shared across all mods
+    let h_dm = hook_iat_main(
         "USER32.dll",
         "DispatchMessageW",
         hook_DispatchMessageW as *mut c_void,
         &ORIG_DISPATCH_MESSAGE_W,
     );
-    hook_iat_main(
+    let h_bp = hook_iat_main(
         "USER32.dll",
         "BeginPaint",
         hook_BeginPaint as *mut c_void,
         &ORIG_BEGIN_PAINT,
     );
-    hook_iat_main(
+    let h_ep = hook_iat_main(
         "USER32.dll",
         "EndPaint",
         hook_EndPaint as *mut c_void,
         &ORIG_END_PAINT,
+    );
+    let mut h_dw = hook_iat_main(
+        "USER32.dll",
+        "DestroyWindow",
+        hook_DestroyWindow as *mut c_void,
+        &ORIG_DESTROY_WINDOW,
+    );
+    if !h_dw {
+        h_dw = hook_iat_all_modules(
+            "USER32.dll",
+            "DestroyWindow",
+            hook_DestroyWindow as *mut c_void,
+            &ORIG_DESTROY_WINDOW,
+            dll_mod,
+        ) > 0;
+    }
+    let mut h_pq = hook_iat_main(
+        "USER32.dll",
+        "PostQuitMessage",
+        hook_PostQuitMessage as *mut c_void,
+        &ORIG_POST_QUIT_MESSAGE,
+    );
+    if !h_pq {
+        h_pq = hook_iat_all_modules(
+            "USER32.dll",
+            "PostQuitMessage",
+            hook_PostQuitMessage as *mut c_void,
+            &ORIG_POST_QUIT_MESSAGE,
+            dll_mod,
+        ) > 0;
+    }
+    log_line(
+        "core",
+        &format!(
+            "Core USER32 IAT hooks: DispatchMessageW={h_dm} BeginPaint={h_bp} EndPaint={h_ep} DestroyWindow={h_dw} PostQuitMessage={h_pq}"
+        ),
     );
 
     let cfg = Config::load(&base_dir.join("pmm_config.ini"));
@@ -238,6 +332,7 @@ pub unsafe extern "system" fn DllMain(
         let h_usize = hinst as usize;
         thread::spawn(move || bootstrap(h_usize as HMODULE));
     } else if reason == DLL_PROCESS_DETACH {
+        SHUTTING_DOWN.store(true, Ordering::Release);
         mods::redraw_coalescer::stop_flusher();
     }
     1

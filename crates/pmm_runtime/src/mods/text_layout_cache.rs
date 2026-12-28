@@ -5,7 +5,7 @@ use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::win32::*;
 use pmm_core::{log_line, Mod, ModContext};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -100,7 +100,7 @@ pub fn invalidate_text_layout_cache() {
 /// Synchronously releases all cached IDWriteTextLayout & IDWriteRenderingParams refs on the UI thread.
 pub unsafe fn release_all_now() {
     invalidate_text_layout_cache();
-    TLS_LAYOUT.with(|cell| {
+    let _ = TLS_LAYOUT.try_with(|cell| {
         if let Ok(mut c) = cell.try_borrow_mut() {
             c.clear();
         }
@@ -167,7 +167,7 @@ unsafe extern "system" fn hook_CreateRenderingParams(
 ) -> i32 {
     let orig: FnCreateRenderingParams =
         std::mem::transmute(ORIG_CREATE_RENDERING_PARAMS.load(Ordering::Acquire));
-    if out_params.is_null() {
+    if crate::is_shutting_down() || out_params.is_null() {
         return orig(this, out_params);
     }
     let total = RPARAMS_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -210,7 +210,7 @@ unsafe extern "system" fn hook_CreateMonitorRenderingParams(
 ) -> i32 {
     let orig: FnCreateMonitorRenderingParams =
         std::mem::transmute(ORIG_CREATE_MONITOR_RENDERING_PARAMS.load(Ordering::Acquire));
-    if out_params.is_null() {
+    if crate::is_shutting_down() || out_params.is_null() {
         return orig(this, monitor, out_params);
     }
     let key = (monitor as usize).max(1);
@@ -426,6 +426,48 @@ impl CharAdvanceCache {
 thread_local! {
     static TLS_MEASURE: RefCell<ThreadMeasureCache> = RefCell::new(ThreadMeasureCache::new());
     static TLS_CHAR_ADV: RefCell<CharAdvanceCache> = RefCell::new(CharAdvanceCache::new());
+    static TLS_KNOWN_FMTS: RefCell<(u64, HashSet<usize>)> = RefCell::new((0, HashSet::with_capacity(64)));
+}
+
+#[inline]
+fn register_known_text_format(fmt: usize) {
+    if fmt < 0x10000 || (fmt & 7) != 0 || fmt >= 0x0000_7FFF_FFFF_0000 {
+        return;
+    }
+    let cur = CACHE_GEN.load(Ordering::Acquire);
+    let _ = TLS_KNOWN_FMTS.try_with(|cell| {
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            if g.0 != cur {
+                g.1.clear();
+                g.0 = cur;
+            }
+            if g.1.len() < 512 {
+                g.1.insert(fmt);
+            }
+        }
+    });
+}
+
+#[inline]
+fn is_known_text_format(fmt: usize) -> bool {
+    if fmt < 0x10000 || (fmt & 7) != 0 || fmt >= 0x0000_7FFF_FFFF_0000 {
+        return false;
+    }
+    let cur = CACHE_GEN.load(Ordering::Acquire);
+    TLS_KNOWN_FMTS
+        .try_with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                if g.0 != cur {
+                    g.1.clear();
+                    g.0 = cur;
+                    return false;
+                }
+                g.1.contains(&fmt)
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
 }
 
 #[inline]
@@ -518,11 +560,13 @@ unsafe extern "system" fn hook_MeasureString(
     len: i32,
 ) -> f32 {
     let tramp: FnMeasureString = std::mem::transmute(TRAMP_MEASURE_STRING.load(Ordering::Acquire));
-    if font.is_null() || text.is_null() {
+    if crate::is_shutting_down() || font.is_null() || text.is_null() {
         return tramp(font, text, len);
     }
     let fmt = *((font as *const u8).add(0x58) as *const *mut c_void);
-    if fmt.is_null() {
+    // Validate fmt was genuinely seen as an IDWriteTextFormat* in CreateTextLayout:
+    // some non-DWrite/teardown font objects store non-pointer values (e.g. 0x7) at +0x58!
+    if !is_known_text_format(fmt as usize) {
         return tramp(font, text, len);
     }
 
@@ -772,7 +816,7 @@ unsafe extern "system" fn hook_CreateTextLayout(
     let tramp: FnCreateTextLayout =
         std::mem::transmute(TRAMP_CREATE_TEXT_LAYOUT.load(Ordering::Acquire));
 
-    if out_layout.is_null() || text.is_null() || text_format.is_null() {
+    if crate::is_shutting_down() || out_layout.is_null() || text.is_null() || text_format.is_null() {
         return tramp(out_layout, text, len, text_format, max_width, max_height);
     }
 
@@ -792,6 +836,7 @@ unsafe extern "system" fn hook_CreateTextLayout(
 
     let slice = std::slice::from_raw_parts(text, actual_len);
     crate::mods::gpu_timeline::capture_clip_name(slice);
+    register_known_text_format(text_format as usize);
     let (size_bits, align, wrap) = format_fingerprint(text_format);
     let (mw_bits, mh_bits) = if wrap == 1 || max_width >= 10_000.0 {
         (0u32, 0u32)
