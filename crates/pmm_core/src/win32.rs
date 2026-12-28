@@ -42,6 +42,7 @@ pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_RBUTTONDOWN: UINT = 0x0204;
 pub const MK_LBUTTON: usize = 0x0001;
+pub const VK_LBUTTON: i32 = 0x01;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_MOUSEHWHEEL: UINT = 0x020E;
 pub const WM_DPICHANGED: UINT = 0x02E0;
@@ -232,6 +233,7 @@ extern "system" {
         -> usize;
     pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub fn IsWindow(hWnd: HWND) -> BOOL;
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
     pub fn CreateWindowExW(

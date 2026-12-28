@@ -27,8 +27,28 @@ static TRAMP_SET_ZOOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_SET_VIEW_RANGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 pub static IN_WHEEL_DISPATCH: AtomicBool = AtomicBool::new(false);
+pub static KEY_HANDLED_NAV: AtomicBool = AtomicBool::new(false);
 pub static WHEEL_HANDLED_H_OR_Z: AtomicBool = AtomicBool::new(false);
 static ACTIVE_WHEEL_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+#[inline]
+fn sc_min() -> f64 {
+    1e-7
+}
+
+#[inline]
+fn sc_max() -> f64 {
+    100.0
+}
+
+#[inline]
+fn resolve_timeline_hwnd() -> HWND {
+    let h = drawbot_display_list::timeline_hwnd();
+    if !h.is_null() {
+        return h;
+    }
+    ACTIVE_WHEEL_HWND.load(Ordering::Acquire)
+}
 
 pub fn set_active_wheel_hwnd(hwnd: HWND) {
     ACTIVE_WHEEL_HWND.store(hwnd, Ordering::Release);
@@ -52,6 +72,24 @@ struct AnimState {
     scroll_cur_tick: f64,
     scroll_target_tick: f64,
     scroll_scale: f64,
+    kzoom_active: bool,
+    kzoom_view: usize,
+    kzoom_cur_start: f64,
+    kzoom_cur_log: f64,
+    kzoom_target_log: f64,
+    kzoom_focus_tick: f64,
+    kzoom_center_px: f64,
+    kzoom_clamped_zero: bool,
+    calibrated_center_px: f64,
+    glide_active: bool,
+    glide_view: usize,
+    glide_u: f64,
+    glide_start_0: f64,
+    glide_start_1: f64,
+    glide_scale_0: f64,
+    glide_scale_1: f64,
+    glide_cur_start: f64,
+    glide_cur_scale: f64,
     drag_active: bool,
     drag_view: usize,
     drag_hwnd: usize,
@@ -59,16 +97,19 @@ struct AnimState {
     drag_anchor_tick: f64,
     drag_cur_tick: f64,
     drag_scale: f64,
+    drag_vel_tps: f64,
+    drag_last_move: Instant,
     drag_last_present: Instant,
     in_callback: bool,
 }
 
 impl Default for AnimState {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             timer_hwnd: 0,
-            last_tick: Instant::now(),
-            last_input: Instant::now(),
+            last_tick: now,
+            last_input: now,
             gpu_active: false,
             zoom_active: false,
             zoom_view: 0,
@@ -82,6 +123,24 @@ impl Default for AnimState {
             scroll_cur_tick: 0.0,
             scroll_target_tick: 0.0,
             scroll_scale: 0.0,
+            kzoom_active: false,
+            kzoom_view: 0,
+            kzoom_cur_start: 0.0,
+            kzoom_cur_log: 0.0,
+            kzoom_target_log: 0.0,
+            kzoom_focus_tick: 0.0,
+            kzoom_center_px: 0.0,
+            kzoom_clamped_zero: false,
+            calibrated_center_px: 0.0,
+            glide_active: false,
+            glide_view: 0,
+            glide_u: 0.0,
+            glide_start_0: 0.0,
+            glide_start_1: 0.0,
+            glide_scale_0: 0.0,
+            glide_scale_1: 0.0,
+            glide_cur_start: 0.0,
+            glide_cur_scale: 0.0,
             drag_active: false,
             drag_view: 0,
             drag_hwnd: 0,
@@ -89,8 +148,60 @@ impl Default for AnimState {
             drag_anchor_tick: 0.0,
             drag_cur_tick: 0.0,
             drag_scale: 0.0,
-            drag_last_present: Instant::now(),
+            drag_vel_tps: 0.0,
+            drag_last_move: now,
+            drag_last_present: now,
             in_callback: false,
+        }
+    }
+}
+
+impl AnimState {
+    /// Returns the exact on-screen GPU camera `(start_tick, zoom_scale)` if any smooth animation
+    /// is active for `view`, so switching modes or reversing direction never teleports to Premiere's
+    /// stale/pre-captured `TimelineView` state.
+    #[inline]
+    fn current_visual_pose(&self, view: usize) -> Option<(f64, f64)> {
+        if !self.gpu_active {
+            return None;
+        }
+        if self.kzoom_active && self.kzoom_view == view {
+            Some((self.kzoom_cur_start, self.kzoom_cur_log.exp()))
+        } else if self.glide_active && self.glide_view == view {
+            Some((self.glide_cur_start, self.glide_cur_scale))
+        } else if self.zoom_active && self.zoom_view == view {
+            Some((self.zoom_cur_start_tick, self.zoom_cur_log.exp()))
+        } else if self.scroll_active && self.scroll_view == view {
+            Some((self.scroll_cur_tick, self.scroll_scale))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn apply_bounds(&mut self, res: &DriveResult) {
+        if let Some(max_sc) = res.clamped_max_scale {
+            let max_log = max_sc.ln();
+            if self.zoom_active && self.zoom_target_log > max_log {
+                self.zoom_target_log = max_log;
+            }
+            if self.kzoom_active && self.kzoom_target_log > max_log {
+                self.kzoom_target_log = max_log;
+            }
+        }
+        if let Some(min_sc) = res.clamped_min_scale {
+            let min_log = min_sc.ln();
+            if self.zoom_active && self.zoom_target_log < min_log {
+                self.zoom_target_log = min_log;
+            }
+            if self.kzoom_active && self.kzoom_target_log < min_log {
+                self.kzoom_target_log = min_log;
+            }
+        }
+        if let Some(max_st) = res.clamped_max_start {
+            if self.scroll_active && self.scroll_target_tick > max_st {
+                self.scroll_target_tick = max_st;
+            }
         }
     }
 }
@@ -100,10 +211,11 @@ thread_local! {
 }
 
 fn ensure_timer(st: &mut AnimState) {
-    let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
+    let hwnd = resolve_timeline_hwnd();
     if hwnd.is_null() {
         return;
     }
+    ACTIVE_WHEEL_HWND.store(hwnd, Ordering::Release);
     unsafe {
         if IsWindow(hwnd) != 0 {
             st.timer_hwnd = hwnd as usize;
@@ -131,61 +243,126 @@ pub fn on_destroy() {
             st.gpu_active = false;
             st.zoom_active = false;
             st.scroll_active = false;
+            st.kzoom_active = false;
+            st.glide_active = false;
             st.drag_active = false;
             st.zoom_view = 0;
             st.scroll_view = 0;
+            st.kzoom_view = 0;
+            st.glide_view = 0;
             st.drag_view = 0;
             st.drag_hwnd = 0;
         }
     });
 }
 
-/// Commits an active GPU-accelerated Hand Tool pan cleanly on WM_LBUTTONUP.
-/// Returns `true` if a GPU drag was active and committed.
+/// Finishes an active GPU-accelerated Hand Tool pan on WM_LBUTTONUP.
+/// If released while moving (flick), smoothly glides to rest with inertia at 144 FPS;
+/// otherwise commits immediately at the exact drop point.
+/// Returns `true` if a GPU drag was active.
 pub unsafe fn finish_drag() -> bool {
-    let commit: Option<(*mut c_void, HWND, i64, f64)> = ANIM
+    enum DragFinish {
+        None,
+        Coasting,
+        CommitNow(*mut c_void, HWND, i64, f64),
+    }
+
+    let action = ANIM
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
             if !st.drag_active {
-                return None;
+                return DragFinish::None;
             }
             st.drag_active = false;
             let view = st.drag_view as *mut c_void;
             let hwnd = st.drag_hwnd as HWND;
-            let tick = st.drag_cur_tick.round().max(0.0) as i64;
+            let cur_tick = st.drag_cur_tick.max(0.0);
             let scale = st.drag_scale;
+            let vel = st.drag_vel_tps;
+            let since_move_ms = Instant::now().duration_since(st.drag_last_move).as_millis();
             st.drag_view = 0;
             st.drag_hwnd = 0;
-            if !view.is_null() && scale > 0.0 && scale.is_finite() {
-                Some((view, hwnd, tick, scale))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(None);
+            st.drag_vel_tps = 0.0;
 
-    if let Some((view, hwnd, tick, scale)) = commit {
-        redraw_coalescer::clear_burst();
-        let p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
-        if !p.is_null() {
-            let tramp: FnSetViewRange = std::mem::transmute(p);
-            let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = true);
-            tramp(view, tick, scale, 1, 1);
-            let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = false);
+            if view.is_null() || !(scale > 0.0 && scale.is_finite()) {
+                return DragFinish::None;
+            }
+
+            let ticks_per_px = scale * gpu_timeline::TICKS_PER_SEC;
+            let vel_px_s = if ticks_per_px > 0.0 {
+                vel / ticks_per_px
+            } else {
+                0.0
+            };
+
+            // Flick inertia: only glide when released mid-motion (> 180 px/s within 65 ms of last move)
+            if since_move_ms < 65 && vel_px_s.abs() > 180.0 && !hwnd.is_null() {
+                let mut rc = RECT::default();
+                let vw = if GetClientRect(hwnd, &mut rc) != 0 {
+                    (rc.right - rc.left).max(400) as f64
+                } else {
+                    1400.0
+                };
+                let max_coast = vw * 2.2 * ticks_per_px;
+                let coast = (vel * 0.14).clamp(-max_coast, max_coast);
+                let target = (cur_tick + coast).max(0.0);
+                if (target - cur_tick).abs() > ticks_per_px * 4.0 {
+                    st.zoom_active = false;
+                    st.kzoom_active = false;
+                    st.glide_active = false;
+                    st.scroll_active = true;
+                    st.scroll_view = view as usize;
+                    st.scroll_cur_tick = cur_tick;
+                    st.scroll_target_tick = target;
+                    st.scroll_scale = scale;
+                    st.gpu_active = true;
+                    ACTIVE_WHEEL_HWND.store(hwnd, Ordering::Release);
+                    ensure_timer(&mut st);
+                    return DragFinish::Coasting;
+                }
+            }
+
+            DragFinish::CommitNow(view, hwnd, cur_tick.round() as i64, scale)
+        })
+        .unwrap_or(DragFinish::None);
+
+    match action {
+        DragFinish::None => false,
+        DragFinish::Coasting => true,
+        DragFinish::CommitNow(view, hwnd, tick, scale) => {
+            redraw_coalescer::clear_burst();
+            let p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
+            if !p.is_null() {
+                let tramp: FnSetViewRange = std::mem::transmute(p);
+                let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = true);
+                tramp(view, tick, scale, 1, 1);
+                let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = false);
+            }
+            if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            true
         }
-        if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
-            InvalidateRect(hwnd, null(), 0);
-        }
-        return true;
     }
-    false
 }
 
 pub fn cancel_animations() {
     let commit: Option<(*mut c_void, i64, f64)> = ANIM.with(|cell| {
         let mut st = cell.borrow_mut();
         let out = if st.gpu_active {
-            if st.zoom_active && st.zoom_view != 0 {
+            if st.kzoom_active && st.kzoom_view != 0 {
+                Some((
+                    st.kzoom_view as *mut c_void,
+                    st.kzoom_cur_start.round().max(0.0) as i64,
+                    st.kzoom_cur_log.exp(),
+                ))
+            } else if st.glide_active && st.glide_view != 0 {
+                Some((
+                    st.glide_view as *mut c_void,
+                    st.glide_cur_start.round().max(0.0) as i64,
+                    st.glide_cur_scale,
+                ))
+            } else if st.zoom_active && st.zoom_view != 0 {
                 Some((
                     st.zoom_view as *mut c_void,
                     st.zoom_cur_start_tick.round().max(0.0) as i64,
@@ -206,6 +383,8 @@ pub fn cancel_animations() {
         st.gpu_active = false;
         st.zoom_active = false;
         st.scroll_active = false;
+        st.kzoom_active = false;
+        st.glide_active = false;
         st.drag_active = false;
         if st.timer_hwnd != 0 {
             let h = st.timer_hwnd as HWND;
@@ -234,6 +413,14 @@ pub fn cancel_animations() {
     }
 }
 
+#[derive(Default)]
+struct DriveResult {
+    rendered: bool,
+    clamped_max_scale: Option<f64>,
+    clamped_min_scale: Option<f64>,
+    clamped_max_start: Option<f64>,
+}
+
 unsafe fn drive_display_list_frame(
     hwnd: HWND,
     view: *mut c_void,
@@ -242,9 +429,10 @@ unsafe fn drive_display_list_frame(
     target_start: f64,
     target_scale: f64,
     anchor_px: f64,
-) -> bool {
+) -> DriveResult {
+    let mut res = DriveResult::default();
     if !drawbot_display_list::is_enabled() {
-        return false;
+        return res;
     }
     if !view.is_null() && !hwnd.is_null() {
         if let Some((cap_start, cap_scale)) = drawbot_display_list::compute_silent_precapture(
@@ -261,18 +449,34 @@ unsafe fn drive_display_list_frame(
                 // Sync ground-truth Premiere view state (already clamped by SetViewRange) before UpdateWindow!
                 let actual_start = *((view as *const u8).add(0x1C8) as *const i64);
                 let actual_scale = *((view as *const u8).add(0x1D0) as *const f64);
+                if cap_scale > 0.0 && actual_scale > 0.0 && actual_scale.is_finite() {
+                    if actual_scale < cap_scale * 0.99 {
+                        res.clamped_max_scale = Some(actual_scale);
+                    } else if actual_scale > cap_scale * 1.01 {
+                        res.clamped_min_scale = Some(actual_scale);
+                    }
+                    if cap_start > 10_000
+                        && actual_start < cap_start - 10_000
+                        && (actual_scale - cap_scale).abs() <= cap_scale * 0.01
+                    {
+                        res.clamped_max_start = Some(actual_start as f64);
+                    }
+                }
                 drawbot_display_list::notify_view_state(view, actual_start, actual_scale);
                 InvalidateRect(hwnd, null(), 0);
                 UpdateWindow(hwnd);
                 drawbot_display_list::set_silent_replay_pose(None);
                 if drawbot_display_list::take_silent_presented() {
-                    return true;
+                    res.rendered = true;
+                    return res;
                 }
-                return drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale);
+                res.rendered = drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale);
+                return res;
             }
         }
     }
-    drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale)
+    res.rendered = drawbot_display_list::replay_gpu_frame(hwnd, cur_start, cur_scale);
+    res
 }
 
 unsafe extern "system" fn hook_SetZoomAroundPoint(
@@ -281,17 +485,22 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
     anchor_ptr: *const i64,
 ) {
     let tramp: FnSetZoom = std::mem::transmute(TRAMP_SET_ZOOM.load(Ordering::Acquire));
+    let from_wheel = IN_WHEEL_DISPATCH.load(Ordering::Relaxed);
     if crate::is_shutting_down()
         || this.is_null()
         || new_scale_ptr.is_null()
         || anchor_ptr.is_null()
-        || !IN_WHEEL_DISPATCH.load(Ordering::Relaxed)
     {
         tramp(this, new_scale_ptr, anchor_ptr);
         return;
     }
 
-    WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
+    if from_wheel {
+        WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
+    } else {
+        KEY_HANDLED_NAV.store(true, Ordering::Relaxed);
+        redraw_coalescer::mark_input_burst();
+    }
     let target_scale = *new_scale_ptr;
     let anchor_raw = *anchor_ptr;
     let anchor_x = *(anchor_ptr as *const i32);
@@ -311,7 +520,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         return;
     }
 
-    let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
+    let hwnd = resolve_timeline_hwnd();
     drawbot_display_list::set_timeline_hwnd(hwnd);
     let anchor_px = (anchor_x - header_w).max(0) as f64;
 
@@ -324,22 +533,40 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         if log_delta.abs() < 0.005 {
             return None;
         }
-        if st.zoom_active && st.zoom_view == this as usize {
-            st.zoom_target_log = (st.zoom_target_log + log_delta)
-                .clamp(st.zoom_cur_log - 4.0, st.zoom_cur_log + 4.0);
+        let visual_pose = st.current_visual_pose(this as usize);
+        let was_active = st.zoom_active && st.zoom_view == this as usize;
+        if was_active {
+            let cur_dir = st.zoom_target_log - st.zoom_cur_log;
+            if cur_dir != 0.0 && cur_dir.signum() != log_delta.signum() {
+                st.zoom_target_log = (st.zoom_cur_log + log_delta)
+                    .clamp(sc_min().ln(), sc_max().ln());
+            } else {
+                st.zoom_target_log = (st.zoom_target_log + log_delta)
+                    .clamp(sc_min().ln(), sc_max().ln())
+                    .clamp(st.zoom_cur_log - 4.0, st.zoom_cur_log + 4.0);
+            }
         } else {
+            let (vis_start, vis_scale) = visual_pose.unwrap_or((cur_start_tick as f64, cur_scale));
             st.zoom_active = true;
             st.zoom_view = this as usize;
-            st.zoom_cur_log = cur_scale.ln();
-            st.zoom_target_log = target_scale.ln();
-            st.zoom_cur_start_tick = cur_start_tick as f64;
+            st.zoom_cur_log = vis_scale.ln();
+            st.zoom_target_log = (vis_scale.ln() + log_delta).clamp(sc_min().ln(), sc_max().ln());
+            st.zoom_cur_start_tick = vis_start;
         }
         st.zoom_anchor_tick = anchor_raw;
         st.zoom_anchor_px = anchor_px;
         st.scroll_active = false;
+        st.kzoom_active = false;
+        st.glide_active = false;
 
         let prev_scale = st.zoom_cur_log.exp();
-        let next_log = st.zoom_cur_log + (st.zoom_target_log - st.zoom_cur_log) * 0.25;
+        // When already animating (rapid wheel / continuing from scroll/glide), let the 144 Hz timer
+        // glide continuously without injecting extra discrete jumps on each input event!
+        let next_log = if was_active || visual_pose.is_some() {
+            st.zoom_cur_log
+        } else {
+            st.zoom_cur_log + (st.zoom_target_log - st.zoom_cur_log) * 0.18
+        };
         let next_scale = next_log.exp();
         let delta_ticks = anchor_px * (prev_scale - next_scale) * gpu_timeline::TICKS_PER_SEC;
         st.zoom_cur_start_tick = (st.zoom_cur_start_tick + delta_ticks).max(0.0);
@@ -361,9 +588,10 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
     });
 
     if let Some((next_tick, next_scale, dest_start, dest_scale, try_gpu)) = step {
+        let mut drive_res = DriveResult::default();
         let rendered = if try_gpu {
             if drawbot_display_list::is_enabled() {
-                drive_display_list_frame(
+                drive_res = drive_display_list_frame(
                     hwnd,
                     this,
                     next_tick,
@@ -371,7 +599,8 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
                     dest_start,
                     dest_scale,
                     anchor_px,
-                )
+                );
+                drive_res.rendered
             } else {
                 gpu_timeline::render_gpu_frame(hwnd, next_tick, next_scale)
             }
@@ -381,6 +610,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         if rendered {
             ANIM.with(|c| {
                 let mut st = c.borrow_mut();
+                st.apply_bounds(&drive_res);
                 st.gpu_active = true;
                 st.in_callback = false;
             });
@@ -420,6 +650,253 @@ unsafe extern "system" fn hook_SetViewRange(
         let scale_changed = (zoom_scale - cur_scale).abs() > cur_scale.abs() * 1e-6 + 1e-12;
         let moved = start_tick != cur_tick || scale_changed;
 
+        // Keyboard zoom & page-navigation shortcuts (=, -, \, PgUp, PgDn, custom zoom bindings):
+        // ONLY intercept WM_KEYDOWN when zoom_scale changed (any zoom shortcut / \) or PgUp/PgDn —
+        // NEVER hijack playback auto-scroll (WM_TIMER), arrow-key playhead stepping, or edits/undo!
+        let lbutton_held = (GetKeyState(VK_LBUTTON) as u16 & 0x8000) != 0;
+        let is_key_camera_nav =
+            msg_kind == WM_KEYDOWN && (scale_changed || wparam == 0x21 || wparam == 0x22);
+        if moved
+            && !lbutton_held
+            && is_key_camera_nav
+            && zoom_scale > 0.0
+            && zoom_scale.is_finite()
+            && cur_scale > 0.0
+            && cur_scale.is_finite()
+            && drawbot_display_list::is_enabled()
+        {
+            let hwnd = resolve_timeline_hwnd();
+            if !hwnd.is_null() {
+                KEY_HANDLED_NAV.store(true, Ordering::Relaxed);
+                redraw_coalescer::mark_input_burst();
+                let log_ratio = (zoom_scale / cur_scale).ln();
+
+                // Incremental keyboard zoom (= / - / custom 2x or 0.5x bindings):
+                // Premiere's Zoom Out keeps viewport center fixed; Zoom In snaps the Playhead to viewport center.
+                // Using `focus_tick` + auto-calibrated `center_px`, we track Premiere's exact focal tick
+                // across rapid taps, reversals (out -> in), and 00:00:00:00 clamping with zero drift!
+                let is_incremental_kzoom =
+                    scale_changed && log_ratio.abs() > 0.02 && log_ratio.abs() < 0.85;
+
+                if is_incremental_kzoom {
+                    let mut rc = RECT::default();
+                    let est_center = if GetClientRect(hwnd, &mut rc) != 0 {
+                        let hw = (*((this as *const u8).add(0x1A8) as *const i32)).clamp(80, 1200);
+                        (((rc.right - rc.left) - hw - 21).max(120) as f64) * 0.5
+                    } else {
+                        600.0
+                    };
+
+                    let step = ANIM.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if st.in_callback {
+                            return None;
+                        }
+                        let visual_pose = st.current_visual_pose(this as usize);
+                        let was_kzoom = st.kzoom_active && st.kzoom_view == this as usize;
+
+                        // Auto-calibrate exact viewport center_px from any clean Zoom Out call
+                        if visual_pose.is_none()
+                            && log_ratio > 0.1
+                            && start_tick > 0
+                            && cur_tick > 0
+                        {
+                            let denom = (cur_scale - zoom_scale) * gpu_timeline::TICKS_PER_SEC;
+                            if denom.abs() > 1.0 {
+                                let raw_anc = (start_tick as f64 - cur_tick as f64) / denom;
+                                if (raw_anc - est_center).abs() < 30.0 {
+                                    st.calibrated_center_px = raw_anc;
+                                }
+                            }
+                        }
+                        let center_px = if st.calibrated_center_px > 40.0
+                            && (st.calibrated_center_px - est_center).abs() < 30.0
+                        {
+                            st.calibrated_center_px
+                        } else {
+                            est_center
+                        };
+
+                        let (vis_start, vis_scale) =
+                            visual_pose.unwrap_or((cur_tick as f64, cur_scale));
+
+                        // Detect when Premiere explicitly re-centered the Playhead on Zoom In
+                        let tps = gpu_timeline::TICKS_PER_SEC;
+                        let premiere_old_center = cur_tick as f64 + center_px * cur_scale * tps;
+                        let implied_focus = start_tick as f64 + center_px * zoom_scale * tps;
+                        let snapped_playhead = start_tick > 0
+                            && (implied_focus - premiere_old_center).abs()
+                                > cur_scale * tps * 1.5;
+
+                        if snapped_playhead {
+                            st.kzoom_focus_tick = implied_focus;
+                            st.kzoom_clamped_zero = false;
+                        } else if !was_kzoom {
+                            if start_tick > 0 {
+                                // Only trust implied_focus when Premiere was NOT moved by a previous pre-capture
+                                if visual_pose.is_none() {
+                                    st.kzoom_focus_tick = implied_focus;
+                                } else {
+                                    st.kzoom_focus_tick =
+                                        vis_start + center_px * vis_scale * tps;
+                                }
+                                st.kzoom_clamped_zero = false;
+                            } else if log_ratio > 0.0 {
+                                st.kzoom_focus_tick = vis_start + center_px * vis_scale * tps;
+                                st.kzoom_clamped_zero = false;
+                            } else {
+                                st.kzoom_focus_tick = 0.0;
+                                st.kzoom_clamped_zero = true;
+                            }
+                        } else if st.kzoom_clamped_zero && start_tick > 0 {
+                            st.kzoom_focus_tick = implied_focus;
+                            st.kzoom_clamped_zero = false;
+                        }
+
+                        if was_kzoom {
+                            let step_log = log_ratio.clamp(-0.75, 0.75);
+                            let cur_dir = st.kzoom_target_log - st.kzoom_cur_log;
+                            if cur_dir != 0.0 && cur_dir.signum() != step_log.signum() {
+                                st.kzoom_target_log = (st.kzoom_cur_log + step_log)
+                                    .clamp(sc_min().ln(), sc_max().ln());
+                            } else {
+                                st.kzoom_target_log = (st.kzoom_target_log + step_log)
+                                    .clamp(sc_min().ln(), sc_max().ln())
+                                    .clamp(st.kzoom_cur_log - 4.0, st.kzoom_cur_log + 4.0);
+                            }
+                        } else {
+                            st.kzoom_active = true;
+                            st.kzoom_view = this as usize;
+                            st.kzoom_cur_start = vis_start;
+                            st.kzoom_cur_log = vis_scale.ln();
+                            st.kzoom_target_log =
+                                (vis_scale.ln() + log_ratio).clamp(sc_min().ln(), sc_max().ln());
+                        }
+                        st.kzoom_center_px = center_px;
+                        st.zoom_active = false;
+                        st.scroll_active = false;
+                        st.glide_active = false;
+                        st.drag_active = false;
+
+                        let prev_scale = st.kzoom_cur_log.exp();
+                        let (next_start, next_log) = if was_kzoom || visual_pose.is_some() {
+                            (st.kzoom_cur_start, st.kzoom_cur_log)
+                        } else {
+                            let a = 0.18;
+                            let nl = st.kzoom_cur_log + (st.kzoom_target_log - st.kzoom_cur_log) * a;
+                            let nsc = nl.exp();
+                            let ns = if st.kzoom_clamped_zero {
+                                0.0
+                            } else {
+                                let cur_fpx = (st.kzoom_focus_tick - st.kzoom_cur_start)
+                                    / (prev_scale * tps);
+                                let next_fpx = cur_fpx + (center_px - cur_fpx) * a;
+                                (st.kzoom_focus_tick - next_fpx * nsc * tps).max(0.0)
+                            };
+                            (ns, nl)
+                        };
+                        st.kzoom_cur_start = next_start;
+                        st.kzoom_cur_log = next_log;
+                        let next_scale = next_log.exp();
+
+                        let dest_scale = st.kzoom_target_log.exp();
+                        let dest_start = if st.kzoom_clamped_zero {
+                            0.0
+                        } else {
+                            (st.kzoom_focus_tick - center_px * dest_scale * tps).max(0.0)
+                        };
+
+                        ensure_timer(&mut st);
+                        st.in_callback = true;
+                        Some((next_start, next_scale, dest_start, dest_scale, center_px))
+                    });
+
+                    if let Some((ns, nsc, ds, dsc, cpx)) = step {
+                        let drive_res =
+                            drive_display_list_frame(hwnd, this, ns, nsc, ds, dsc, cpx);
+                        if drive_res.rendered {
+                            ANIM.with(|c| {
+                                let mut st = c.borrow_mut();
+                                st.apply_bounds(&drive_res);
+                                st.gpu_active = true;
+                                st.in_callback = false;
+                            });
+                            return;
+                        }
+                        ANIM.with(|c| {
+                            let mut st = c.borrow_mut();
+                            st.kzoom_active = false;
+                            st.in_callback = false;
+                        });
+                        tramp(this, start_tick, zoom_scale, notify, redraw);
+                        InvalidateRect(hwnd, null(), 0);
+                        return;
+                    }
+                } else {
+                    // Big camera jump (\ Zoom to Sequence, PgUp, PgDn)
+                    let step = ANIM.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if st.in_callback {
+                            return None;
+                        }
+                        let target_s = (start_tick as f64).max(0.0);
+                        let target_sc = zoom_scale;
+                        let (s0, sc0) = st
+                            .current_visual_pose(this as usize)
+                            .unwrap_or((cur_tick as f64, cur_scale));
+                        st.zoom_active = false;
+                        st.kzoom_active = false;
+                        st.scroll_active = false;
+                        st.drag_active = false;
+                        st.glide_active = true;
+                        st.glide_view = this as usize;
+                        st.glide_u = 0.14;
+                        st.glide_start_0 = s0;
+                        st.glide_start_1 = target_s;
+                        st.glide_scale_0 = sc0;
+                        st.glide_scale_1 = target_sc;
+
+                        let log0 = sc0.ln();
+                        let log1 = target_sc.ln();
+                        let next_scale = (log0 + (log1 - log0) * st.glide_u).exp();
+                        let t_lin = if (target_sc - sc0).abs() > sc0 * 1e-4 {
+                            ((next_scale - sc0) / (target_sc - sc0)).clamp(0.0, 1.0)
+                        } else {
+                            st.glide_u
+                        };
+                        let next_start = (s0 + (target_s - s0) * t_lin).max(0.0);
+                        st.glide_cur_start = next_start;
+                        st.glide_cur_scale = next_scale;
+
+                        ensure_timer(&mut st);
+                        st.in_callback = true;
+                        Some((next_start, next_scale, target_s, target_sc))
+                    });
+
+                    if let Some((ns, nsc, ts, tsc)) = step {
+                        let drive_res =
+                            drive_display_list_frame(hwnd, this, ns, nsc, ts, tsc, 0.0);
+                        if drive_res.rendered {
+                            ANIM.with(|c| {
+                                let mut st = c.borrow_mut();
+                                st.gpu_active = true;
+                                st.in_callback = false;
+                            });
+                            return;
+                        }
+                        ANIM.with(|c| {
+                            let mut st = c.borrow_mut();
+                            st.glide_active = false;
+                            st.in_callback = false;
+                        });
+                        tramp(this, start_tick, zoom_scale, notify, redraw);
+                        InvalidateRect(hwnd, null(), 0);
+                        return;
+                    }
+                }
+            }
+        }
+
         if moved
             && !scale_changed
             && msg_kind == WM_MOUSEMOVE
@@ -438,14 +915,20 @@ unsafe extern "system" fn hook_SetViewRange(
                 0
             };
             let client_w = (rc.right - rc.left).max(200) as f64;
+            let down_x = crate::lbutton_down_x();
             let down_y = crate::lbutton_down_y();
             let started_on_sb = client_h > 80
                 && ((down_y >= 0 && down_y >= client_h - 32)
                     || (down_y < 0 && y >= client_h - 32));
+            let started_on_ruler = down_y >= 0 && down_y < 56;
+            let is_edge_autoscroll = down_x >= 0
+                && (x - down_x).abs() >= 3
+                && start_tick != cur_tick
+                && ((start_tick > cur_tick) == (x > down_x));
 
-            // Accelerate Hand Tool (H) pans only; let horizontal scrollbar drags run natively
-            // so the scrollbar thumb & long-range jumps never lose tile coverage.
-            if !started_on_sb {
+            // Accelerate Hand Tool (H) pans with smooth release inertia; let horizontal scrollbar
+            // drags, ruler playhead scrubs, and clip/playhead edge auto-scroll run natively.
+            if !started_on_sb && !started_on_ruler && !is_edge_autoscroll {
                 drawbot_display_list::set_timeline_hwnd(msg_hwnd);
                 redraw_coalescer::mark_input_burst();
 
@@ -471,6 +954,8 @@ unsafe extern "system" fn hook_SetViewRange(
                         st.drag_anchor_tick = start_tick as f64;
                         st.drag_cur_tick = start_tick as f64;
                         st.drag_scale = zoom_scale;
+                        st.drag_vel_tps = 0.0;
+                        st.drag_last_move = now;
                         cur_tick as f64
                     } else {
                         st.drag_cur_tick
@@ -486,6 +971,16 @@ unsafe extern "system" fn hook_SetViewRange(
                     } else {
                         raw_tick
                     };
+                    if !is_first {
+                        let dt_s = now.duration_since(st.drag_last_move).as_secs_f64();
+                        if dt_s > 0.08 {
+                            st.drag_vel_tps = 0.0;
+                        } else if dt_s > 0.0005 {
+                            let inst_vel = (next_tick - prev_tick) / dt_s;
+                            st.drag_vel_tps = st.drag_vel_tps * 0.65 + inst_vel * 0.35;
+                        }
+                        st.drag_last_move = now;
+                    }
                     let dir = (next_tick - prev_tick).signum();
                     let lookahead = (next_tick + dir * client_w * 0.15 * ticks_per_px).max(0.0);
 
@@ -504,11 +999,11 @@ unsafe extern "system" fn hook_SetViewRange(
                 match step {
                     DragStep::Throttle => return,
                     DragStep::Render(nt, lookahead) => {
-                        let rendered = drive_display_list_frame(
+                        let drive_res = drive_display_list_frame(
                             msg_hwnd, this, nt, zoom_scale, lookahead, zoom_scale, 0.0,
                         );
                         ANIM.with(|c| c.borrow_mut().in_callback = false);
-                        if rendered {
+                        if drive_res.rendered {
                             return;
                         }
                         // Pyramid has no tile yet: let Premiere paint once & capture Tile #1!
@@ -544,52 +1039,73 @@ unsafe extern "system" fn hook_SetViewRange(
     let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
     drawbot_display_list::set_timeline_hwnd(hwnd);
 
-    let step: Option<(f64, f64, bool)> = ANIM.with(|cell| {
+    let step: Option<(f64, f64, f64, bool)> = ANIM.with(|cell| {
         let mut st = cell.borrow_mut();
-        if st.in_callback || st.zoom_active {
+        if st.in_callback {
             return None;
         }
-        if st.scroll_active && st.scroll_view == this as usize {
+        let visual_pose = st.current_visual_pose(this as usize);
+        let was_scroll = st.scroll_active && st.scroll_view == this as usize;
+        if was_scroll {
             let cur_dir = st.scroll_target_tick - st.scroll_cur_tick;
             if cur_dir != 0.0 && cur_dir.signum() != (delta_tick as f64).signum() {
-                st.scroll_cur_tick = cur_tick as f64;
-                st.scroll_target_tick = start_tick as f64;
+                // Reverse smoothly from our CURRENT on-screen position (NEVER Premiere's +55% pre-captured cur_tick!)
+                st.scroll_target_tick = (st.scroll_cur_tick + delta_tick as f64).max(0.0);
             } else {
                 st.scroll_target_tick = (st.scroll_target_tick + delta_tick as f64).max(0.0);
             }
         } else {
+            let (vis_start, vis_scale) = visual_pose.unwrap_or((cur_tick as f64, zoom_scale));
+            // Scale delta_tick proportionally if transitioning seamlessly from a mid-flight zoom!
+            let adj_delta = if vis_scale > 0.0 && zoom_scale > 0.0 {
+                (delta_tick as f64) * (vis_scale / zoom_scale)
+            } else {
+                delta_tick as f64
+            };
             st.scroll_active = true;
             st.scroll_view = this as usize;
-            st.scroll_cur_tick = cur_tick as f64;
-            st.scroll_target_tick = start_tick as f64;
+            st.scroll_cur_tick = vis_start;
+            st.scroll_target_tick = (vis_start + adj_delta).max(0.0);
+            st.scroll_scale = vis_scale;
         }
-        st.scroll_scale = zoom_scale;
+        st.zoom_active = false;
+        st.kzoom_active = false;
+        st.glide_active = false;
 
-        let next = st.scroll_cur_tick + (st.scroll_target_tick - st.scroll_cur_tick) * 0.25;
+        // When already scrolling or transitioning from another animation, let the 144 Hz timer
+        // glide continuously without injecting extra 25% micro-jumps on every rapid wheel notch!
+        let next = if was_scroll || visual_pose.is_some() {
+            st.scroll_cur_tick
+        } else {
+            st.scroll_cur_tick + (st.scroll_target_tick - st.scroll_cur_tick) * 0.25
+        };
         st.scroll_cur_tick = next;
         ensure_timer(&mut st);
         st.in_callback = true;
         Some((
             next.max(0.0),
             st.scroll_target_tick.max(0.0),
+            st.scroll_scale,
             drawbot_display_list::is_enabled() || gpu_timeline::is_enabled(),
         ))
     });
 
-    if let Some((next_tick, dest_tick, try_gpu)) = step {
+    if let Some((next_tick, dest_tick, sc, try_gpu)) = step {
+        let mut drive_res = DriveResult::default();
         let rendered = if try_gpu {
             if drawbot_display_list::is_enabled() {
-                drive_display_list_frame(
+                drive_res = drive_display_list_frame(
                     hwnd,
                     this,
                     next_tick,
-                    zoom_scale,
+                    sc,
                     dest_tick,
-                    zoom_scale,
+                    sc,
                     0.0,
-                )
+                );
+                drive_res.rendered
             } else {
-                gpu_timeline::render_gpu_frame(hwnd, next_tick, zoom_scale)
+                gpu_timeline::render_gpu_frame(hwnd, next_tick, sc)
             }
         } else {
             false
@@ -597,12 +1113,13 @@ unsafe extern "system" fn hook_SetViewRange(
         if rendered {
             ANIM.with(|c| {
                 let mut st = c.borrow_mut();
+                st.apply_bounds(&drive_res);
                 st.gpu_active = true;
                 st.in_callback = false;
             });
             return;
         }
-        tramp(this, next_tick.round() as i64, zoom_scale, notify, redraw);
+        tramp(this, next_tick.round() as i64, sc, notify, redraw);
         if drawbot_display_list::is_enabled() && !hwnd.is_null() {
             InvalidateRect(hwnd, null(), 0);
         }
@@ -638,6 +1155,128 @@ pub unsafe fn on_ui_timer_tick() {
         let alpha = 1.0 - (-28.0 * dt).exp();
 
         let idle_timeout = now.duration_since(st.last_input).as_millis() > 450;
+
+        if st.kzoom_active {
+            let tps = gpu_timeline::TICKS_PER_SEC;
+            let kalpha = 1.0 - (-24.0 * dt).exp();
+            let prev_scale = st.kzoom_cur_log.exp();
+            let dest_scale = st.kzoom_target_log.exp();
+            let dest_start = if st.kzoom_clamped_zero {
+                0.0
+            } else {
+                (st.kzoom_focus_tick - st.kzoom_center_px * dest_scale * tps).max(0.0)
+            };
+
+            let log_diff = st.kzoom_target_log - st.kzoom_cur_log;
+            let next_log_step = st.kzoom_cur_log + log_diff * kalpha;
+            let next_scale_step = next_log_step.exp();
+            let next_start_step = if st.kzoom_clamped_zero {
+                0.0
+            } else {
+                let cur_fpx = (st.kzoom_focus_tick - st.kzoom_cur_start) / (prev_scale * tps);
+                let next_fpx = cur_fpx + (st.kzoom_center_px - cur_fpx) * kalpha;
+                (st.kzoom_focus_tick - next_fpx * next_scale_step * tps).max(0.0)
+            };
+
+            let start_err_px = (next_start_step - dest_start).abs() / (next_scale_step * tps).max(1.0);
+            let converged = log_diff.abs() < 0.006 && start_err_px < 0.75;
+            let done = converged || idle_timeout;
+            let (next_start, next_log) = if converged {
+                st.kzoom_active = false;
+                (dest_start, st.kzoom_target_log)
+            } else if idle_timeout {
+                st.kzoom_active = false;
+                (st.kzoom_cur_start, st.kzoom_cur_log)
+            } else {
+                (next_start_step, next_log_step)
+            };
+            st.kzoom_cur_start = next_start;
+            st.kzoom_cur_log = next_log;
+            let next_scale = next_log.exp();
+
+            let v = st.kzoom_view as *mut c_void;
+            let hwnd = st.timer_hwnd as HWND;
+            if done && st.timer_hwnd != 0 {
+                st.timer_hwnd = 0;
+                if IsWindow(hwnd) != 0 {
+                    KillTimer(hwnd, EASE_TIMER_ID);
+                }
+            }
+            st.in_callback = true;
+
+            if st.gpu_active {
+                if done {
+                    st.gpu_active = false;
+                    return Step::GpuCommit(v, next_start.round().max(0.0) as i64, next_scale);
+                }
+                return Step::GpuRender(
+                    hwnd,
+                    v,
+                    next_start,
+                    next_scale,
+                    dest_start,
+                    dest_scale,
+                    st.kzoom_center_px,
+                );
+            }
+            return Step::NativeScroll(v, next_start.round().max(0.0) as i64, next_scale);
+        }
+
+        if st.glide_active {
+            let glide_alpha = 1.0 - (-22.0 * dt).exp();
+            st.glide_u += (1.0 - st.glide_u) * glide_alpha;
+            let converged = (1.0 - st.glide_u) < 0.008;
+            let done = converged || idle_timeout;
+            let u = if converged {
+                st.glide_active = false;
+                1.0
+            } else if idle_timeout {
+                st.glide_active = false;
+                st.glide_u
+            } else {
+                st.glide_u
+            };
+            let log0 = st.glide_scale_0.ln();
+            let log1 = st.glide_scale_1.ln();
+            let next_scale = (log0 + (log1 - log0) * u).exp();
+            let t_lin = if (st.glide_scale_1 - st.glide_scale_0).abs() > st.glide_scale_0 * 1e-4 {
+                ((next_scale - st.glide_scale_0) / (st.glide_scale_1 - st.glide_scale_0))
+                    .clamp(0.0, 1.0)
+            } else {
+                u
+            };
+            let next_start = (st.glide_start_0 + (st.glide_start_1 - st.glide_start_0) * t_lin)
+                .max(0.0);
+            st.glide_cur_start = next_start;
+            st.glide_cur_scale = next_scale;
+
+            let v = st.glide_view as *mut c_void;
+            let hwnd = st.timer_hwnd as HWND;
+            if done && st.timer_hwnd != 0 {
+                st.timer_hwnd = 0;
+                if IsWindow(hwnd) != 0 {
+                    KillTimer(hwnd, EASE_TIMER_ID);
+                }
+            }
+            st.in_callback = true;
+
+            if st.gpu_active {
+                if done {
+                    st.gpu_active = false;
+                    return Step::GpuCommit(v, next_start.round() as i64, next_scale);
+                }
+                return Step::GpuRender(
+                    hwnd,
+                    v,
+                    next_start,
+                    next_scale,
+                    st.glide_start_1,
+                    st.glide_scale_1,
+                    0.0,
+                );
+            }
+            return Step::NativeScroll(v, next_start.round() as i64, next_scale);
+        }
 
         if st.zoom_active {
             let diff = st.zoom_target_log - st.zoom_cur_log;
@@ -752,8 +1391,9 @@ pub unsafe fn on_ui_timer_tick() {
     match step {
         Step::None => {}
         Step::GpuRender(hwnd, view, start_tick, scale, dest_start, dest_scale, anchor_px) => {
+            let mut drive_res = DriveResult::default();
             if drawbot_display_list::is_enabled() {
-                drive_display_list_frame(
+                drive_res = drive_display_list_frame(
                     hwnd,
                     view,
                     start_tick,
@@ -765,7 +1405,11 @@ pub unsafe fn on_ui_timer_tick() {
             } else {
                 gpu_timeline::render_gpu_frame(hwnd, start_tick, scale);
             }
-            ANIM.with(|c| c.borrow_mut().in_callback = false);
+            ANIM.with(|c| {
+                let mut st = c.borrow_mut();
+                st.apply_bounds(&drive_res);
+                st.in_callback = false;
+            });
         }
         Step::GpuCommit(view, start_tick, scale) => {
             redraw_coalescer::clear_burst();
