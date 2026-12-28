@@ -8,10 +8,15 @@ use pmm_core::{log_line, set_base_dir, Config, ModContext};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static CUR_MSG_KIND: AtomicU32 = AtomicU32::new(0);
+static CUR_MSG_WPARAM: AtomicUsize = AtomicUsize::new(0);
+static CUR_MSG_LPARAM: AtomicIsize = AtomicIsize::new(0);
+static CUR_MSG_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static LBUTTON_DOWN_Y: AtomicI32 = AtomicI32::new(-1);
 static ORIG_DISPATCH_MESSAGE_W: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_BEGIN_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_END_PAINT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -27,6 +32,21 @@ type FnPostQuitMessage = unsafe extern "system" fn(i32);
 #[inline]
 pub fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn current_dispatch_info() -> (u32, usize, isize, HWND) {
+    (
+        CUR_MSG_KIND.load(Ordering::Relaxed),
+        CUR_MSG_WPARAM.load(Ordering::Relaxed),
+        CUR_MSG_LPARAM.load(Ordering::Relaxed),
+        CUR_MSG_HWND.load(Ordering::Relaxed),
+    )
+}
+
+#[inline]
+pub fn lbutton_down_y() -> i32 {
+    LBUTTON_DOWN_Y.load(Ordering::Relaxed)
 }
 
 unsafe fn release_timeline_resources() {
@@ -145,6 +165,10 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
         return orig(msg);
     }
     let kind = (*msg).message;
+    CUR_MSG_KIND.store(kind, Ordering::Relaxed);
+    CUR_MSG_WPARAM.store((*msg).wParam, Ordering::Relaxed);
+    CUR_MSG_LPARAM.store((*msg).lParam, Ordering::Relaxed);
+    CUR_MSG_HWND.store((*msg).hwnd, Ordering::Relaxed);
 
     // 1. UI-thread smooth timeline animation tick
     if kind == WM_TIMER && (*msg).wParam == mods::smooth_timeline::EASE_TIMER_ID {
@@ -162,16 +186,38 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
             mods::drawbot_accel::invalidate_drawbot_caches();
             mods::drawbot_display_list::invalidate_pyramid();
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+        WM_LBUTTONDOWN => {
+            let down_y = (((*msg).lParam >> 16) & 0xFFFF) as i16 as i32;
+            LBUTTON_DOWN_Y.store(down_y, Ordering::Relaxed);
+            mods::smooth_timeline::cancel_animations();
+            let tl = mods::drawbot_display_list::timeline_hwnd();
+            // Keep GPU tile pyramid intact when clicking inside the timeline so Hand Tool (H)
+            // and horizontal scrollbar drags start immediately at 144 FPS; non-pan clicks invalidate on WM_LBUTTONUP.
+            if tl.is_null() || (*msg).hwnd != tl {
+                mods::drawbot_display_list::invalidate_pyramid();
+            }
+        }
+        WM_LBUTTONUP => {
+            LBUTTON_DOWN_Y.store(-1, Ordering::Relaxed);
+            if !mods::smooth_timeline::finish_drag() {
+                mods::drawbot_display_list::invalidate_pyramid();
+            }
+        }
+        WM_RBUTTONDOWN => {
             mods::smooth_timeline::cancel_animations();
             mods::drawbot_display_list::invalidate_pyramid();
         }
         WM_KEYDOWN => {
             let vk = (*msg).wParam;
             // Ignore modifier keys (Shift=0x10, Ctrl=0x11, Alt=0x12, L/R variants 0xA0..=0xA5)
-            // so holding Alt/Shift while zooming/scrolling never cancels easing or wipes the GPU pyramid!
-            let is_mod = (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5);
-            if !is_mod {
+            // and pure tool-switch keys (H=0x48 Hand, V=0x56 Selection, Z=0x5A Zoom)
+            // so switching to Hand Tool never wipes the GPU pyramid before your first pan!
+            let is_mod_or_tool = (vk >= 0x10 && vk <= 0x12)
+                || (vk >= 0xA0 && vk <= 0xA5)
+                || vk == 0x48
+                || vk == 0x56
+                || vk == 0x5A;
+            if !is_mod_or_tool {
                 mods::smooth_timeline::cancel_animations();
                 mods::drawbot_display_list::invalidate_pyramid();
             }
@@ -216,6 +262,7 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
     };
 
     let ret = orig(msg);
+    CUR_MSG_KIND.store(0, Ordering::Relaxed);
 
     if is_wheel {
         mods::smooth_timeline::IN_WHEEL_DISPATCH.store(false, Ordering::Release);

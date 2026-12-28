@@ -810,7 +810,7 @@ unsafe fn draw_pyramid_layers(
             continue;
         }
         let scale_x = t.zoom_scale / zoom_scale;
-        if scale_x < 0.06 || scale_x > 16.0 {
+        if scale_x < 0.01 || scale_x > 100.0 {
             continue;
         }
         let log_err = scale_x.ln().abs();

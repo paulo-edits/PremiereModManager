@@ -52,6 +52,14 @@ struct AnimState {
     scroll_cur_tick: f64,
     scroll_target_tick: f64,
     scroll_scale: f64,
+    drag_active: bool,
+    drag_view: usize,
+    drag_hwnd: usize,
+    drag_anchor_x: i32,
+    drag_anchor_tick: f64,
+    drag_cur_tick: f64,
+    drag_scale: f64,
+    drag_last_present: Instant,
     in_callback: bool,
 }
 
@@ -74,6 +82,14 @@ impl Default for AnimState {
             scroll_cur_tick: 0.0,
             scroll_target_tick: 0.0,
             scroll_scale: 0.0,
+            drag_active: false,
+            drag_view: 0,
+            drag_hwnd: 0,
+            drag_anchor_x: 0,
+            drag_anchor_tick: 0.0,
+            drag_cur_tick: 0.0,
+            drag_scale: 0.0,
+            drag_last_present: Instant::now(),
             in_callback: false,
         }
     }
@@ -115,10 +131,54 @@ pub fn on_destroy() {
             st.gpu_active = false;
             st.zoom_active = false;
             st.scroll_active = false;
+            st.drag_active = false;
             st.zoom_view = 0;
             st.scroll_view = 0;
+            st.drag_view = 0;
+            st.drag_hwnd = 0;
         }
     });
+}
+
+/// Commits an active GPU-accelerated Hand Tool pan cleanly on WM_LBUTTONUP.
+/// Returns `true` if a GPU drag was active and committed.
+pub unsafe fn finish_drag() -> bool {
+    let commit: Option<(*mut c_void, HWND, i64, f64)> = ANIM
+        .try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.drag_active {
+                return None;
+            }
+            st.drag_active = false;
+            let view = st.drag_view as *mut c_void;
+            let hwnd = st.drag_hwnd as HWND;
+            let tick = st.drag_cur_tick.round().max(0.0) as i64;
+            let scale = st.drag_scale;
+            st.drag_view = 0;
+            st.drag_hwnd = 0;
+            if !view.is_null() && scale > 0.0 && scale.is_finite() {
+                Some((view, hwnd, tick, scale))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(None);
+
+    if let Some((view, hwnd, tick, scale)) = commit {
+        redraw_coalescer::clear_burst();
+        let p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
+        if !p.is_null() {
+            let tramp: FnSetViewRange = std::mem::transmute(p);
+            let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = true);
+            tramp(view, tick, scale, 1, 1);
+            let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = false);
+        }
+        if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
+        }
+        return true;
+    }
+    false
 }
 
 pub fn cancel_animations() {
@@ -146,6 +206,7 @@ pub fn cancel_animations() {
         st.gpu_active = false;
         st.zoom_active = false;
         st.scroll_active = false;
+        st.drag_active = false;
         if st.timer_hwnd != 0 {
             let h = st.timer_hwnd as HWND;
             st.timer_hwnd = 0;
@@ -353,6 +414,114 @@ unsafe extern "system" fn hook_SetViewRange(
     drawbot_display_list::notify_view_state(this, start_tick, zoom_scale);
 
     if !IN_WHEEL_DISPATCH.load(Ordering::Relaxed) {
+        let cur_tick = *((this as *const u8).add(0x1C8) as *const i64);
+        let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
+        let (msg_kind, wparam, lparam, msg_hwnd) = crate::current_dispatch_info();
+        let scale_changed = (zoom_scale - cur_scale).abs() > cur_scale.abs() * 1e-6 + 1e-12;
+        let moved = start_tick != cur_tick || scale_changed;
+
+        if moved
+            && !scale_changed
+            && msg_kind == WM_MOUSEMOVE
+            && (wparam & MK_LBUTTON) != 0
+            && !msg_hwnd.is_null()
+            && zoom_scale > 0.0
+            && zoom_scale.is_finite()
+            && drawbot_display_list::is_enabled()
+        {
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let client_h = if GetClientRect(msg_hwnd, &mut rc) != 0 {
+                rc.bottom - rc.top
+            } else {
+                0
+            };
+            let client_w = (rc.right - rc.left).max(200) as f64;
+            let down_y = crate::lbutton_down_y();
+            let started_on_sb = client_h > 80
+                && ((down_y >= 0 && down_y >= client_h - 32)
+                    || (down_y < 0 && y >= client_h - 32));
+
+            // Accelerate Hand Tool (H) pans only; let horizontal scrollbar drags run natively
+            // so the scrollbar thumb & long-range jumps never lose tile coverage.
+            if !started_on_sb {
+                drawbot_display_list::set_timeline_hwnd(msg_hwnd);
+                redraw_coalescer::mark_input_burst();
+
+                let ticks_per_px = zoom_scale * gpu_timeline::TICKS_PER_SEC;
+                enum DragStep {
+                    Skip,
+                    Throttle,
+                    Render(f64, f64), // (cur_start, lookahead_start)
+                }
+
+                let step = ANIM.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    if st.in_callback {
+                        return DragStep::Skip;
+                    }
+                    let now = Instant::now();
+                    let is_first = !st.drag_active || st.drag_view != this as usize;
+                    let prev_tick = if is_first {
+                        st.drag_active = true;
+                        st.drag_view = this as usize;
+                        st.drag_hwnd = msg_hwnd as usize;
+                        st.drag_anchor_x = x;
+                        st.drag_anchor_tick = start_tick as f64;
+                        st.drag_cur_tick = start_tick as f64;
+                        st.drag_scale = zoom_scale;
+                        cur_tick as f64
+                    } else {
+                        st.drag_cur_tick
+                    };
+
+                    // Hand Tool (H) pan: exact 1:1 mouse pixels immune to silent pre-capture shifts
+                    let raw_tick =
+                        st.drag_anchor_tick - (x - st.drag_anchor_x) as f64 * ticks_per_px;
+                    let next_tick = if raw_tick < 0.0 {
+                        st.drag_anchor_tick = 0.0;
+                        st.drag_anchor_x = x;
+                        0.0
+                    } else {
+                        raw_tick
+                    };
+                    let dir = (next_tick - prev_tick).signum();
+                    let lookahead = (next_tick + dir * client_w * 0.15 * ticks_per_px).max(0.0);
+
+                    st.drag_cur_tick = next_tick;
+                    st.drag_scale = zoom_scale;
+
+                    // Cap GPU present rate during 1000 Hz mouse drag to ~165 Hz (6 ms)
+                    if !is_first && now.duration_since(st.drag_last_present).as_micros() < 6000 {
+                        return DragStep::Throttle;
+                    }
+                    st.drag_last_present = now;
+                    st.in_callback = true;
+                    DragStep::Render(next_tick, lookahead)
+                });
+
+                match step {
+                    DragStep::Throttle => return,
+                    DragStep::Render(nt, lookahead) => {
+                        let rendered = drive_display_list_frame(
+                            msg_hwnd, this, nt, zoom_scale, lookahead, zoom_scale, 0.0,
+                        );
+                        ANIM.with(|c| c.borrow_mut().in_callback = false);
+                        if rendered {
+                            return;
+                        }
+                        // Pyramid has no tile yet: let Premiere paint once & capture Tile #1!
+                        ANIM.with(|c| c.borrow_mut().drag_active = false);
+                        tramp(this, start_tick, zoom_scale, notify, redraw);
+                        InvalidateRect(msg_hwnd, null(), 0);
+                        return;
+                    }
+                    DragStep::Skip => {}
+                }
+            }
+        }
+
         tramp(this, start_tick, zoom_scale, notify, redraw);
         return;
     }
@@ -468,15 +637,19 @@ pub unsafe fn on_ui_timer_tick() {
         st.last_tick = now;
         let alpha = 1.0 - (-28.0 * dt).exp();
 
-        let idle_timeout = now.duration_since(st.last_input).as_millis() > 145;
+        let idle_timeout = now.duration_since(st.last_input).as_millis() > 450;
 
         if st.zoom_active {
             let diff = st.zoom_target_log - st.zoom_cur_log;
             let prev_scale = st.zoom_cur_log.exp();
-            let done = diff.abs() < 0.007 || idle_timeout;
-            let next_log = if done {
+            let converged = diff.abs() < 0.007;
+            let done = converged || idle_timeout;
+            let next_log = if converged {
                 st.zoom_active = false;
                 st.zoom_target_log
+            } else if idle_timeout {
+                st.zoom_active = false;
+                st.zoom_cur_log
             } else {
                 st.zoom_cur_log + diff * alpha
             };
@@ -523,10 +696,14 @@ pub unsafe fn on_ui_timer_tick() {
         if st.scroll_active {
             let diff = st.scroll_target_tick - st.scroll_cur_tick;
             let min_diff = (st.scroll_scale * gpu_timeline::TICKS_PER_SEC * 0.5).max(1000.0);
-            let done = diff.abs() < min_diff || idle_timeout;
-            let next = if done {
+            let converged = diff.abs() < min_diff;
+            let done = converged || idle_timeout;
+            let next = if converged {
                 st.scroll_active = false;
                 st.scroll_target_tick
+            } else if idle_timeout {
+                st.scroll_active = false;
+                st.scroll_cur_tick
             } else {
                 st.scroll_cur_tick + diff * alpha
             };
