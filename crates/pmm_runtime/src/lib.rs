@@ -184,6 +184,31 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
         return 0;
     }
 
+    // 1b. DaVinci Resolve-style middle-mouse-button horizontal timeline pan
+    match kind {
+        WM_MBUTTONDOWN => {
+            let x = ((*msg).lParam & 0xFFFF) as i16 as i32;
+            let y = (((*msg).lParam >> 16) & 0xFFFF) as i16 as i32;
+            if mods::smooth_timeline::begin_middle_pan((*msg).hwnd, x, y) {
+                return 0;
+            }
+        }
+        WM_MOUSEMOVE if mods::smooth_timeline::is_middle_pan_active() => {
+            let x = ((*msg).lParam & 0xFFFF) as i16 as i32;
+            if mods::smooth_timeline::update_middle_pan((*msg).hwnd, x) {
+                return 0;
+            }
+        }
+        WM_MBUTTONUP if mods::smooth_timeline::is_middle_pan_active() => {
+            mods::smooth_timeline::finish_middle_pan();
+            return 0;
+        }
+        WM_CAPTURECHANGED if mods::smooth_timeline::is_middle_pan_active() => {
+            mods::smooth_timeline::finish_middle_pan();
+        }
+        _ => {}
+    }
+
     // 2. Clean invalidation / safety cancellation events
     match kind {
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -383,18 +408,33 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
         config: cfg,
     };
 
+    let mut smooth_on = true;
+    let mut middle_pan_on = true;
+    if let Some(ref tt) = tt_manifest {
+        smooth_on = tt.enabled
+            && tt
+                .settings
+                .get("smooth_144fps")
+                .map(|val| {
+                    matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+                })
+                .unwrap_or(true);
+        middle_pan_on = tt.enabled
+            && tt
+                .settings
+                .get("middle_mouse_pan")
+                .map(|val| {
+                    matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+                })
+                .unwrap_or(true);
+    }
+    mods::smooth_timeline::set_middle_pan_enabled(middle_pan_on);
+
     for m in mods::all_mods() {
         let enabled = if let Some(ref tt) = tt_manifest {
             let is_tt_component = tt.components.iter().any(|c| c == m.id());
             if is_tt_component {
-                let smooth_on = tt
-                    .settings
-                    .get("smooth_144fps")
-                    .map(|val| {
-                        matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
-                    })
-                    .unwrap_or(true);
-                tt.enabled && smooth_on
+                smooth_on
             } else {
                 ctx.config.get_bool(m.id(), m.default_enabled())
             }
@@ -409,6 +449,18 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
             Ok(info) => log_line(m.id(), &format!("LOADED — {} ({info})", m.name())),
             Err(err) => log_line(m.id(), &format!("FAILED — {} ({err})", m.name())),
         }
+    }
+
+    if middle_pan_on && !smooth_on {
+        match mods::smooth_timeline::init_middle_pan_only(&ctx) {
+            Ok(info) => log_line("middle_mouse_pan", &format!("LOADED — ({info})")),
+            Err(err) => log_line("middle_mouse_pan", &format!("FAILED — ({err})")),
+        }
+    } else if middle_pan_on {
+        log_line(
+            "middle_mouse_pan",
+            "ENABLED — DaVinci Resolve middle-mouse horizontal pan",
+        );
     }
 
     // Load any enabled external plugin DLLs from mods/*/mod.json

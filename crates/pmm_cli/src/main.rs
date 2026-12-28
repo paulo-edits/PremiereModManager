@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use pmm_core::manifest::{discover_mods, json_escape, ModManifest};
 use pmm_core::win32::*;
 use std::env;
@@ -5,8 +7,11 @@ use std::ffi::c_void;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -176,6 +181,7 @@ fn exe_dir() -> PathBuf {
 
 fn is_startup_enabled() -> bool {
     Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
         .args(["query", RUN_KEY, "/v", RUN_VALUE])
         .output()
         .map(|o| o.status.success())
@@ -187,6 +193,7 @@ fn set_startup_enabled(enable: bool) -> Result<(), String> {
         let exe = env::current_exe().map_err(|e| e.to_string())?;
         let val = format!("\"{}\" --watch", exe.display());
         let status = Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "add", RUN_KEY, "/v", RUN_VALUE, "/t", "REG_SZ", "/d", &val, "/f",
             ])
@@ -199,6 +206,7 @@ fn set_startup_enabled(enable: bool) -> Result<(), String> {
         }
     } else {
         let _ = Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["delete", RUN_KEY, "/v", RUN_VALUE, "/f"])
             .status();
         Ok(())
@@ -420,7 +428,10 @@ fn open_app_window(url: &str) {
             return;
         }
     }
-    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    let _ = Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", "start", "", url])
+        .spawn();
 }
 
 fn run_hub(dir: PathBuf, target: String, open_window: bool) {
@@ -483,7 +494,7 @@ fn main() {
         i += 1;
     }
 
-    if args.iter().any(|a| a == "--hub") {
+    if args.iter().any(|a| a == "--hub") || args.len() == 1 {
         run_hub(dir, target_name, true);
         return;
     }

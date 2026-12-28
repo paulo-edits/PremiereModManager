@@ -35,7 +35,29 @@ static VSCROLL_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
 pub static IN_WHEEL_DISPATCH: AtomicBool = AtomicBool::new(false);
 pub static KEY_HANDLED_NAV: AtomicBool = AtomicBool::new(false);
 pub static WHEEL_HANDLED_H_OR_Z: AtomicBool = AtomicBool::new(false);
+static MIDDLE_PAN_ENABLED: AtomicBool = AtomicBool::new(false);
+static LAST_VIEW_PTR: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ACTIVE_WHEEL_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+#[inline]
+pub fn set_middle_pan_enabled(enabled: bool) {
+    MIDDLE_PAN_ENABLED.store(enabled, Ordering::Release);
+}
+
+#[inline]
+pub fn is_middle_pan_enabled() -> bool {
+    MIDDLE_PAN_ENABLED.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_middle_pan_active() -> bool {
+    ANIM.try_with(|cell| {
+        cell.try_borrow()
+            .map(|st| st.middle_pan_active)
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
 
 #[inline]
 fn sc_min() -> f64 {
@@ -76,8 +98,13 @@ pub fn current_gpu_pose() -> Option<(f64, f64)> {
             }
         }
         if st.drag_active && st.drag_scale > 0.0 {
-            let lbtn = unsafe { (GetKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 };
-            if lbtn {
+            let vk = if st.middle_pan_active {
+                VK_MBUTTON
+            } else {
+                VK_LBUTTON
+            };
+            let btn_held = unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 };
+            if btn_held {
                 return Some((st.drag_cur_tick, st.drag_scale));
             }
         }
@@ -157,6 +184,7 @@ struct AnimState {
     glide_cur_start: f64,
     glide_cur_scale: f64,
     drag_active: bool,
+    middle_pan_active: bool,
     drag_view: usize,
     drag_hwnd: usize,
     drag_anchor_x: i32,
@@ -230,6 +258,7 @@ impl Default for AnimState {
             glide_cur_start: 0.0,
             glide_cur_scale: 0.0,
             drag_active: false,
+            middle_pan_active: false,
             drag_view: 0,
             drag_hwnd: 0,
             drag_anchor_x: 0,
@@ -355,6 +384,12 @@ pub fn on_destroy() {
             st.scroll_active = false;
             st.kzoom_active = false;
             st.glide_active = false;
+            if st.middle_pan_active {
+                st.middle_pan_active = false;
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
             st.drag_active = false;
             st.sb_drag_active = false;
             st.vscroll_active = false;
@@ -576,9 +611,20 @@ pub fn cancel_animations() {
         st.scroll_active = false;
         st.kzoom_active = false;
         st.glide_active = false;
+        let release_cap = if st.middle_pan_active {
+            st.middle_pan_active = false;
+            true
+        } else {
+            false
+        };
         st.drag_active = false;
         st.sb_drag_active = false;
         drawbot_display_list::clear_sb_drag_visual();
+        if release_cap {
+            unsafe {
+                ReleaseCapture();
+            }
+        }
         if st.timer_hwnd != 0 {
             let h = st.timer_hwnd as HWND;
             st.timer_hwnd = 0;
@@ -1053,6 +1099,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
     let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
     let header_w = *((this as *const u8).add(0x1A8) as *const i32);
 
+    LAST_VIEW_PTR.store(this, Ordering::Release);
     gpu_timeline::notify_view_state(this, cur_start_tick, cur_scale);
     drawbot_display_list::notify_view_state(this, cur_start_tick, cur_scale);
 
@@ -1190,6 +1237,7 @@ unsafe extern "system" fn hook_SetViewRange(
         return;
     }
 
+    LAST_VIEW_PTR.store(this, Ordering::Release);
     gpu_timeline::notify_view_state(this, start_tick, zoom_scale);
     drawbot_display_list::notify_view_state(this, start_tick, zoom_scale);
 
@@ -2175,6 +2223,241 @@ pub unsafe fn on_ui_timer_tick() {
             tramp(view, tick, scale, 1, 1);
             ANIM.with(|c| c.borrow_mut().in_callback = false);
         }
+    }
+}
+
+/// Starts a DaVinci Resolve-style middle-mouse-button horizontal timeline pan.
+/// Returns `true` if the click was captured inside the timeline area.
+pub unsafe fn begin_middle_pan(hwnd: HWND, x: i32, y: i32) -> bool {
+    if !is_middle_pan_enabled() || crate::is_shutting_down() || hwnd.is_null() {
+        return false;
+    }
+    if TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire).is_null() {
+        return false;
+    }
+    let tl = resolve_timeline_hwnd();
+    if tl.is_null() || hwnd != tl || IsWindow(hwnd) == 0 {
+        return false;
+    }
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc) == 0 {
+        return false;
+    }
+    let client_h = rc.bottom - rc.top;
+    // Only capture inside the timeline body (avoid tab header & bottom scrollbar)
+    if client_h <= 80 || y < 28 || y >= client_h - 26 {
+        return false;
+    }
+
+    let mut view = LAST_VIEW_PTR.load(Ordering::Acquire);
+    if view.is_null() {
+        if let Some((_, _, v)) = drawbot_display_list::current_timeline_layout_info() {
+            view = v;
+        }
+    }
+    if view.is_null() {
+        return false;
+    }
+
+    // Commit any active scroll/zoom animation cleanly so we start from exact visual pose
+    cancel_animations();
+
+    let cur_tick = *((view as *const u8).add(0x1C8) as *const i64);
+    let cur_scale = *((view as *const u8).add(0x1D0) as *const f64);
+    if !(cur_scale > 0.0 && cur_scale.is_finite()) {
+        return false;
+    }
+
+    let ok = ANIM
+        .try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.in_callback {
+                return false;
+            }
+            let now = Instant::now();
+            st.drag_active = true;
+            st.middle_pan_active = true;
+            st.drag_view = view as usize;
+            st.drag_hwnd = hwnd as usize;
+            st.drag_anchor_x = x;
+            st.drag_anchor_tick = cur_tick.max(0) as f64;
+            st.drag_cur_tick = cur_tick.max(0) as f64;
+            st.drag_scale = cur_scale;
+            st.drag_vel_tps = 0.0;
+            st.drag_last_move = now;
+            st.drag_last_present = now;
+            st.gpu_active = drawbot_display_list::is_enabled();
+            true
+        })
+        .unwrap_or(false);
+
+    if !ok {
+        return false;
+    }
+
+    ACTIVE_WHEEL_HWND.store(hwnd, Ordering::Release);
+    drawbot_display_list::set_timeline_hwnd(hwnd);
+    redraw_coalescer::mark_input_burst();
+    SetCapture(hwnd);
+    let cur = LoadCursorW(null_mut(), IDC_SIZEALL as *const u16);
+    if !cur.is_null() {
+        SetCursor(cur);
+    }
+    true
+}
+
+/// Updates an active middle-mouse-button horizontal timeline pan at up to ~165 Hz.
+/// Returns `true` if a middle-mouse pan was active and consumed the mouse move.
+pub unsafe fn update_middle_pan(hwnd: HWND, x: i32) -> bool {
+    if !is_middle_pan_active() {
+        return false;
+    }
+    let btn_held = (GetKeyState(VK_MBUTTON) as u16 & 0x8000) != 0;
+    if !btn_held {
+        finish_middle_pan();
+        return true;
+    }
+
+    let cur = LoadCursorW(null_mut(), IDC_SIZEALL as *const u16);
+    if !cur.is_null() {
+        SetCursor(cur);
+    }
+
+    let mut rc = RECT::default();
+    let client_w = if !hwnd.is_null() && GetClientRect(hwnd, &mut rc) != 0 {
+        (rc.right - rc.left).max(200) as f64
+    } else {
+        1400.0
+    };
+
+    enum PanStep {
+        Skip,
+        Throttle,
+        Render(*mut c_void, HWND, f64, f64, f64), // (view, hwnd, cur_start, lookahead, scale)
+    }
+
+    let step = ANIM
+        .try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            if !st.middle_pan_active || st.in_callback {
+                return PanStep::Skip;
+            }
+            let view = st.drag_view as *mut c_void;
+            let pan_hwnd = st.drag_hwnd as HWND;
+            let scale = st.drag_scale;
+            if view.is_null() || pan_hwnd.is_null() || !(scale > 0.0 && scale.is_finite()) {
+                return PanStep::Skip;
+            }
+            let now = Instant::now();
+            let ticks_per_px = scale * gpu_timeline::TICKS_PER_SEC;
+            let prev_tick = st.drag_cur_tick;
+            let raw_tick = st.drag_anchor_tick - (x - st.drag_anchor_x) as f64 * ticks_per_px;
+            let next_tick = if raw_tick < 0.0 {
+                st.drag_anchor_tick = 0.0;
+                st.drag_anchor_x = x;
+                0.0
+            } else {
+                raw_tick
+            };
+            let dt_s = now.duration_since(st.drag_last_move).as_secs_f64();
+            if dt_s > 0.08 {
+                st.drag_vel_tps = 0.0;
+            } else if dt_s > 0.0005 {
+                let inst_vel = (next_tick - prev_tick) / dt_s;
+                st.drag_vel_tps = st.drag_vel_tps * 0.65 + inst_vel * 0.35;
+            }
+            st.drag_last_move = now;
+            st.drag_cur_tick = next_tick;
+
+            let dir = (next_tick - prev_tick).signum();
+            let lookahead = (next_tick + dir * client_w * 0.15 * ticks_per_px).max(0.0);
+
+            if now.duration_since(st.drag_last_present).as_micros() < 6000 {
+                return PanStep::Throttle;
+            }
+            st.drag_last_present = now;
+            st.in_callback = true;
+            PanStep::Render(view, pan_hwnd, next_tick, lookahead, scale)
+        })
+        .unwrap_or(PanStep::Skip);
+
+    match step {
+        PanStep::Skip | PanStep::Throttle => return true,
+        PanStep::Render(view, pan_hwnd, next_tick, lookahead, scale) => {
+            redraw_coalescer::mark_input_burst();
+            if drawbot_display_list::is_enabled() {
+                let drive_res = drive_display_list_frame(
+                    pan_hwnd, view, next_tick, scale, lookahead, scale, 0.0,
+                );
+                if drive_res.rendered {
+                    ANIM.with(|c| c.borrow_mut().in_callback = false);
+                    return true;
+                }
+            }
+            // Fallback: native SetViewRange update (also seeds Tile #1 on next paint)
+            let tramp_p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
+            if !tramp_p.is_null() {
+                let tramp: FnSetViewRange = std::mem::transmute(tramp_p);
+                tramp(view, next_tick.round().max(0.0) as i64, scale, 1, 1);
+                if drawbot_display_list::is_enabled() && IsWindow(pan_hwnd) != 0 {
+                    InvalidateRect(pan_hwnd, null(), 0);
+                }
+            }
+            ANIM.with(|c| c.borrow_mut().in_callback = false);
+            true
+        }
+    }
+}
+
+/// Finishes an active middle-mouse-button pan, releasing mouse capture and applying smooth flick inertia.
+/// Returns `true` if a middle-mouse pan was active.
+pub unsafe fn finish_middle_pan() -> bool {
+    let was_middle = ANIM
+        .try_with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.middle_pan_active {
+                st.middle_pan_active = false;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !was_middle {
+        return false;
+    }
+    ReleaseCapture();
+    finish_drag()
+}
+
+/// Installs only the `SetViewRange` hook when `Timeline Suave` is disabled but
+/// `middle_mouse_pan` is enabled, so middle-mouse drag still works natively.
+pub fn init_middle_pan_only(ctx: &ModContext) -> Result<String, String> {
+    if !TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire).is_null() {
+        return Ok("SetViewRange already hooked".to_string());
+    }
+    let Some((text_base, text_len)) = ctx.text_section else {
+        return Err("main module .text section not found".to_string());
+    };
+    unsafe {
+        timeBeginPeriod(1);
+        let page = alloc_trampoline_page();
+        if page.is_null() {
+            return Err("VirtualAlloc trampoline page failed".to_string());
+        }
+        if let Some(addr) = scan_region(text_base, text_len, SIG_SET_VIEW_RANGE) {
+            if install_inline_detour(
+                addr,
+                14,
+                hook_SetViewRange as *const c_void,
+                page,
+                &TRAMP_SET_VIEW_RANGE,
+            ) {
+                let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
+                return Ok(format!("SetViewRange(+0x{rva:X}) [middle-pan only]"));
+            }
+        }
+        Err("SetViewRange AOB signature did not match".to_string())
     }
 }
 

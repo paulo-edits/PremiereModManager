@@ -41,8 +41,15 @@ pub const WM_MOUSEMOVE: UINT = 0x0200;
 pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
 pub const WM_RBUTTONDOWN: UINT = 0x0204;
+pub const WM_MBUTTONDOWN: UINT = 0x0207;
+pub const WM_MBUTTONUP: UINT = 0x0208;
+pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const MK_LBUTTON: usize = 0x0001;
+pub const MK_MBUTTON: usize = 0x0010;
 pub const VK_LBUTTON: i32 = 0x01;
+pub const VK_MBUTTON: i32 = 0x04;
+pub const IDC_SIZEALL: usize = 32646;
+pub const IDC_HAND: usize = 32649;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_MOUSEHWHEEL: UINT = 0x020E;
 pub const WM_DPICHANGED: UINT = 0x02E0;
@@ -274,6 +281,10 @@ extern "system" {
     pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn ReleaseDC(hWnd: HWND, hDC: HDC) -> i32;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
+    pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> *mut c_void;
+    pub fn SetCursor(hCursor: *mut c_void) -> *mut c_void;
 }
 
 #[repr(C)]

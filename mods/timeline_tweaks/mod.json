@@ -17,6 +17,7 @@
     "smooth_timeline"
   ],
   "settings": {
-    "smooth_144fps": true
+    "smooth_144fps": true,
+    "middle_mouse_pan": true
   }
 }
