@@ -1,8 +1,8 @@
 # Handoff — PremiereModManager (PMM)
 
 **Última atualização:** 2026-12-28  
-**Branch ativa & vencedora:** `exp/drawbot-display-list`  
-**Status do build:** `target\release\pmm.exe` + `target\release\pmm_runtime.dll` + `target\release\pmm_config.ini` compilados limpos (`2/2` testes unitários passando, 0 warnings).
+**Branch ativa & vencedora:** `main` (promovida de `exp/drawbot-display-list` em `268bfaf` + Hub & SDK v1 + fix `0x88990015`)  
+**Status do build:** `target\release\pmm.exe` (**469 KB**, Hub + Auto-Attach + CLI) + `target\release\pmm_runtime.dll` (**628 KB**) + `mods/timeline_tweaks/mod.json` + `sdk/` compilados limpos (`3/3` testes unitários passando, 0 warnings).
 
 ---
 
@@ -130,6 +130,9 @@
 1. ~~**Passo 1 — Finalizar centralização exata do Zoom pelo Teclado + Playhead 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
 2. ~~**Passo 2 — Scrollbar Horizontal & Bolinhas `O` de Zoom a 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
 3. ~~**Passo 3 — Scroll Vertical Smooth a 144 FPS (`Ctrl + Wheel` nas tracks `V1..V14` e `A1..A11`)**~~ ✅ **CONCLUÍDO & VALIDADO!**
-4. **Passo Final — Promoção & Polimento pro dia a dia:**
-   - Adicionar modo `--watch` / auto-attach no `pmm.exe` (para anexar automaticamente sempre que o Premiere abrir, sem re-injetar no mesmo PID).
-   - Promover `exp/drawbot-display-list` para `main`.
+4. ~~**Passo Final — Promoção, PremiereMods Hub, Auto-Attach & SDK v1**~~ ✅ **CONCLUÍDO & VALIDADO!**
+   - `exp/drawbot-display-list` promovida para `main` (`268bfaf`).
+   - **PremiereMods Hub** (`pmm.exe --hub` / `--watch`) com UI limpa aprovada, tela separada por mod, `Atividade` resumida + log técnico, auto-attach automático (proteção contra dupla injeção), e opção *Iniciar com o Windows* (`HKCU\...\Run`).
+   - **`TimelineTweaks` v1.0.0** (`mods/timeline_tweaks/mod.json`) expondo apenas a opção limpa **`Timeline Suave`** (que controla os 7 módulos internos de performance juntos).
+   - **SDK v1 para Mods Externos** (`sdk/pmm_mod_sdk.h`, `sdk/README.md`, `external_loader.rs`) via C ABI `PmmHostApi` + `pmm_mod_init`.
+   - **Corrigido `D2DERR_WRONG_RESOURCE_DOMAIN` (`0x88990015` / `-2003238891`)** no auto-attach (`38e2a8d`, `5547f3f`): atraso de `5s` pós-splash, auto-cura no `hook_DcEndDraw`, e escopo de cache de brushes/bitmaps restrito ao `TIMELINE_DC` persistente. Validado com **0 erros**, **`0,35 ms/frame` GPU replay**, **`97,4%` bitmap pool** e **`PostQuitMessage(0)`** limpo.
