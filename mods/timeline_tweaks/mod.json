@@ -1,0 +1,22 @@
+{
+  "id": "timeline_tweaks",
+  "name": "TimelineTweaks",
+  "version": "1.0.0",
+  "author": "Paulo",
+  "category": "Timeline",
+  "description": "Conjunto de melhorias e novos recursos nativos para a timeline do Premiere Pro.",
+  "type": "builtin",
+  "enabled": true,
+  "components": [
+    "redraw_coalescer",
+    "display_cache",
+    "text_layout_cache",
+    "d2d_bitmap_pool",
+    "drawbot_accel",
+    "drawbot_display_list",
+    "smooth_timeline"
+  ],
+  "settings": {
+    "smooth_144fps": true
+  }
+}

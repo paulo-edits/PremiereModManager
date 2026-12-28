@@ -2,6 +2,7 @@ pub mod d2d_bitmap_pool;
 pub mod display_cache;
 pub mod drawbot_accel;
 pub mod drawbot_display_list;
+pub mod external_loader;
 pub mod gpu_timeline;
 pub mod redraw_coalescer;
 pub mod smooth_timeline;

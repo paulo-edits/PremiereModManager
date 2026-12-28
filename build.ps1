@@ -22,6 +22,12 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Copy-Item -Force "$PSScriptRoot\pmm_config.ini" "$PSScriptRoot\target\release\pmm_config.ini"
+if (Test-Path "$PSScriptRoot\mods") {
+    Copy-Item -Recurse -Force "$PSScriptRoot\mods" "$PSScriptRoot\target\release\"
+}
+if (Test-Path "$PSScriptRoot\sdk") {
+    Copy-Item -Recurse -Force "$PSScriptRoot\sdk" "$PSScriptRoot\target\release\"
+}
 Write-Host ""
 Write-Host "PremiereModManager pronto em: $PSScriptRoot\target\release" -ForegroundColor Green
 Get-ChildItem "$PSScriptRoot\target\release" -Include "pmm.exe","pmm_runtime.dll","pmm_config.ini" -File -Recurse -Depth 0 | Select-Object Name, Length

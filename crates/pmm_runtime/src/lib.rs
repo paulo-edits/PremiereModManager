@@ -370,6 +370,11 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
     );
 
     let cfg = Config::load(&base_dir.join("pmm_config.ini"));
+    // If mods/timeline_tweaks/mod.json exists, let its enabled flag & settings drive built-in TimelineTweaks!
+    let tt_manifest = pmm_core::manifest::ModManifest::load(
+        &base_dir.join("mods").join("timeline_tweaks").join("mod.json"),
+    )
+    .ok();
     let main_mod = GetModuleHandleW(null()) as *const u8;
     let ctx = ModContext {
         dll_module: dll_mod,
@@ -379,9 +384,25 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
     };
 
     for m in mods::all_mods() {
-        let enabled = ctx.config.get_bool(m.id(), m.default_enabled());
+        let enabled = if let Some(ref tt) = tt_manifest {
+            let is_tt_component = tt.components.iter().any(|c| c == m.id());
+            if is_tt_component {
+                let smooth_on = tt
+                    .settings
+                    .get("smooth_144fps")
+                    .map(|val| {
+                        matches!(val.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+                    })
+                    .unwrap_or(true);
+                tt.enabled && smooth_on
+            } else {
+                ctx.config.get_bool(m.id(), m.default_enabled())
+            }
+        } else {
+            ctx.config.get_bool(m.id(), m.default_enabled())
+        };
         if !enabled {
-            log_line(m.id(), &format!("SKIPPED (disabled in pmm_config.ini) — {}", m.name()));
+            log_line(m.id(), &format!("SKIPPED (disabled) — {}", m.name()));
             continue;
         }
         match m.init(&ctx) {
@@ -389,6 +410,9 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
             Err(err) => log_line(m.id(), &format!("FAILED — {} ({err})", m.name())),
         }
     }
+
+    // Load any enabled external plugin DLLs from mods/*/mod.json
+    mods::external_loader::load_external_mods(&base_dir, &ctx);
 }
 
 #[no_mangle]

@@ -1,5 +1,6 @@
 pub mod aob;
 pub mod detour;
+pub mod manifest;
 pub mod pe;
 pub mod win32;
 
