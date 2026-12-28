@@ -5,10 +5,10 @@ use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::win32::*;
 use pmm_core::{log_line, Mod, ModContext};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // Unique 32-byte AOB signatures verified against Adobe Premiere Pro 2027 `.text` (1 hit each in 647 MB).
@@ -68,6 +68,8 @@ static TRAMP_CREATE_TEXT_LAYOUT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_MEASURE_STRING: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_CREATE_RENDERING_PARAMS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_CREATE_MONITOR_RENDERING_PARAMS: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static DWRITE_BASE: AtomicUsize = AtomicUsize::new(0);
+static DWRITE_END: AtomicUsize = AtomicUsize::new(0);
 
 static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 static LAYOUT_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -253,6 +255,18 @@ unsafe fn patch_dwrite_factory_vtable() -> bool {
     if h_dw.is_null() {
         return false;
     }
+    // Record DWrite.dll image range [base, base + SizeOfImage) to safely validate IDWriteTextFormat* vtables
+    let base_ptr = h_dw as *const u8;
+    if *(base_ptr as *const u16) == 0x5A4D {
+        let lfanew = *(base_ptr.add(0x3C) as *const u32) as usize;
+        let nt = base_ptr.add(lfanew);
+        if *(nt as *const u32) == 0x0000_4550 && *(nt.add(24) as *const u16) == 0x020B {
+            let img_size = *(nt.add(80) as *const u32) as usize;
+            let base = h_dw as usize;
+            DWRITE_BASE.store(base, Ordering::Release);
+            DWRITE_END.store(base.saturating_add(img_size), Ordering::Release);
+        }
+    }
     let proc = GetProcAddress(h_dw, b"DWriteCreateFactory\0".as_ptr());
     if proc.is_null() {
         return false;
@@ -426,48 +440,21 @@ impl CharAdvanceCache {
 thread_local! {
     static TLS_MEASURE: RefCell<ThreadMeasureCache> = RefCell::new(ThreadMeasureCache::new());
     static TLS_CHAR_ADV: RefCell<CharAdvanceCache> = RefCell::new(CharAdvanceCache::new());
-    static TLS_KNOWN_FMTS: RefCell<(u64, HashSet<usize>)> = RefCell::new((0, HashSet::with_capacity(64)));
 }
 
 #[inline]
-fn register_known_text_format(fmt: usize) {
-    if fmt < 0x10000 || (fmt & 7) != 0 || fmt >= 0x0000_7FFF_FFFF_0000 {
-        return;
-    }
-    let cur = CACHE_GEN.load(Ordering::Acquire);
-    let _ = TLS_KNOWN_FMTS.try_with(|cell| {
-        if let Ok(mut g) = cell.try_borrow_mut() {
-            if g.0 != cur {
-                g.1.clear();
-                g.0 = cur;
-            }
-            if g.1.len() < 512 {
-                g.1.insert(fmt);
-            }
-        }
-    });
-}
-
-#[inline]
-fn is_known_text_format(fmt: usize) -> bool {
-    if fmt < 0x10000 || (fmt & 7) != 0 || fmt >= 0x0000_7FFF_FFFF_0000 {
+unsafe fn is_valid_dwrite_format(fmt: *mut c_void) -> bool {
+    let addr = fmt as usize;
+    if addr < 0x10000 || (addr & 7) != 0 || addr >= 0x0000_7FFF_FFFF_0000 {
         return false;
     }
-    let cur = CACHE_GEN.load(Ordering::Acquire);
-    TLS_KNOWN_FMTS
-        .try_with(|cell| {
-            if let Ok(mut g) = cell.try_borrow_mut() {
-                if g.0 != cur {
-                    g.1.clear();
-                    g.0 = cur;
-                    return false;
-                }
-                g.1.contains(&fmt)
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false)
+    let base = DWRITE_BASE.load(Ordering::Relaxed);
+    let end = DWRITE_END.load(Ordering::Relaxed);
+    if base == 0 || end <= base {
+        return false;
+    }
+    let vtbl = *(fmt as *const usize);
+    vtbl >= base && vtbl < end
 }
 
 #[inline]
@@ -564,9 +551,9 @@ unsafe extern "system" fn hook_MeasureString(
         return tramp(font, text, len);
     }
     let fmt = *((font as *const u8).add(0x58) as *const *mut c_void);
-    // Validate fmt was genuinely seen as an IDWriteTextFormat* in CreateTextLayout:
-    // some non-DWrite/teardown font objects store non-pointer values (e.g. 0x7) at +0x58!
-    if !is_known_text_format(fmt as usize) {
+    // Validate fmt is a genuine IDWriteTextFormat* whose vtable resides in DWrite.dll:
+    // some non-DWrite/teardown font objects store small integers (e.g. 0x7) at +0x58!
+    if !is_valid_dwrite_format(fmt) {
         return tramp(font, text, len);
     }
 
@@ -836,7 +823,6 @@ unsafe extern "system" fn hook_CreateTextLayout(
 
     let slice = std::slice::from_raw_parts(text, actual_len);
     crate::mods::gpu_timeline::capture_clip_name(slice);
-    register_known_text_format(text_format as usize);
     let (size_bits, align, wrap) = format_fingerprint(text_format);
     let (mw_bits, mh_bits) = if wrap == 1 || max_width >= 10_000.0 {
         (0u32, 0u32)
