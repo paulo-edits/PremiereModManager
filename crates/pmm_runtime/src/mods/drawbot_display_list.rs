@@ -1061,6 +1061,15 @@ pub fn timeline_hwnd() -> HWND {
     TIMELINE_HWND.load(Ordering::Acquire)
 }
 
+/// Returns `true` if `rt` is the persistent Timeline Direct2D render target.
+/// Scoping D2D brush/bitmap caches to this persistent RT prevents `D2DERR_WRONG_RESOURCE_DOMAIN`
+/// (`0x88990015`) when Premiere destroys transient popup/dialog RTs and Windows recycles their address.
+#[inline]
+pub fn is_timeline_dc(rt: *mut c_void) -> bool {
+    let tl_dc = TIMELINE_DC.load(Ordering::Acquire);
+    !tl_dc.is_null() && rt == tl_dc
+}
+
 /// Synchronously releases all held GPU ID2D1Bitmap1 tiles & swapchain on the UI thread before D2D teardown.
 pub unsafe fn release_all_now() {
     PYRAMID_GEN.fetch_add(1, Ordering::AcqRel);

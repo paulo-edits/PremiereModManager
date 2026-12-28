@@ -1043,6 +1043,12 @@ unsafe extern "system" fn hook_BrushGetOrCreate(
 
     install_rt_vtable_hooks(rt_ptr);
 
+    // Only cache D2D brushes on the persistent Timeline render target — transient popup/panel/offscreen
+    // RTs get destroyed and their heap addresses recycled, causing D2DERR_WRONG_RESOURCE_DOMAIN (0x88990015).
+    if !crate::mods::drawbot_display_list::is_timeline_dc(rt_ptr) {
+        return tramp(os_brush, out_brush, rt_comptr_ptr);
+    }
+
     let total = BRUSH_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
 
     // Fast path for OSSolidBrush: key purely by (rt_ptr, RGBA color at +0x08..+0x18),

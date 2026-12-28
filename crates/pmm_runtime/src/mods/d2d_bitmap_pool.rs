@@ -524,6 +524,10 @@ unsafe extern "system" fn hook_CreateD2DBitmap(
     let pixel_data = *(base.add(0x58) as *const *const u8);
     let rt = *rt_ptr;
 
+    if !crate::mods::drawbot_display_list::is_timeline_dc(rt) {
+        return tramp(this, out_bitmap, rt_ptr);
+    }
+
     if w == 0 || h == 0 || w > 8192 || h > 8192 {
         return tramp(this, out_bitmap, rt_ptr);
     }
