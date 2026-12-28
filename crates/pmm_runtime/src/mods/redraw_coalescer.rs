@@ -5,7 +5,7 @@ use pmm_core::win32::*;
 use pmm_core::{Mod, ModContext};
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -22,6 +22,7 @@ struct HwndDirty {
 
 static DIRTY_TABLE: OnceLock<Mutex<Vec<HwndDirty>>> = OnceLock::new();
 static LAST_BURST_TICK: AtomicU64 = AtomicU64::new(0);
+static STOP_FLUSHER: AtomicBool = AtomicBool::new(false);
 static ORIG_INVALIDATE_RECT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_UPDATE_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_REDRAW_WINDOW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -34,9 +35,18 @@ pub fn mark_input_burst() {
     LAST_BURST_TICK.store(tick_now(), Ordering::Relaxed);
 }
 
+pub fn clear_burst() {
+    LAST_BURST_TICK.store(0, Ordering::Relaxed);
+}
+
+pub fn stop_flusher() {
+    STOP_FLUSHER.store(true, Ordering::Release);
+}
+
 #[inline]
 fn in_burst(now: u64) -> bool {
-    now.saturating_sub(LAST_BURST_TICK.load(Ordering::Relaxed)) <= 120
+    let t = LAST_BURST_TICK.load(Ordering::Relaxed);
+    t != 0 && now.saturating_sub(t) <= 120
 }
 
 #[inline]
@@ -224,36 +234,41 @@ impl Mod for RedrawCoalescerMod {
             }
 
             // Lightweight flusher thread ensures tail dirty rects always flush after burst ends
-            thread::spawn(|| loop {
-                let now = tick_now();
-                if !in_burst(now) {
-                    let p = ORIG_INVALIDATE_RECT.load(Ordering::Acquire);
-                    if !p.is_null() {
-                        let orig: FnInvalidateRect = std::mem::transmute(p);
-                        let mut pending: Vec<(HWND, Vec<RECT>, BOOL)> = Vec::new();
-                        if let Some(table) = DIRTY_TABLE.get() {
-                            if let Ok(mut guard) = table.try_lock() {
-                                for slot in guard.iter_mut() {
-                                    if !slot.rects.is_empty() {
-                                        let rects = std::mem::take(&mut slot.rects);
-                                        let er = if slot.erase { 1 } else { 0 };
-                                        slot.erase = false;
-                                        slot.last_flush = now;
-                                        pending.push((slot.hwnd as HWND, rects, er));
+            thread::spawn(|| {
+                while !STOP_FLUSHER.load(Ordering::Acquire) {
+                    let now = tick_now();
+                    if !in_burst(now) {
+                        let p = ORIG_INVALIDATE_RECT.load(Ordering::Acquire);
+                        if !p.is_null() {
+                            let orig: FnInvalidateRect = std::mem::transmute(p);
+                            let mut pending: Vec<(HWND, Vec<RECT>, BOOL)> = Vec::new();
+                            if let Some(table) = DIRTY_TABLE.get() {
+                                if let Ok(mut guard) = table.try_lock() {
+                                    for slot in guard.iter_mut() {
+                                        if !slot.rects.is_empty() {
+                                            let rects = std::mem::take(&mut slot.rects);
+                                            let er = if slot.erase { 1 } else { 0 };
+                                            slot.erase = false;
+                                            slot.last_flush = now;
+                                            pending.push((slot.hwnd as HWND, rects, er));
+                                        }
+                                    }
+                                }
+                            }
+                            for (h, rects, er) in pending {
+                                if STOP_FLUSHER.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if !h.is_null() && IsWindow(h) != 0 {
+                                    for r in &rects {
+                                        orig(h, r, er);
                                     }
                                 }
                             }
                         }
-                        for (h, rects, er) in pending {
-                            if !h.is_null() && IsWindow(h) != 0 {
-                                for r in &rects {
-                                    orig(h, r, er);
-                                }
-                            }
-                        }
                     }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                thread::sleep(Duration::from_millis(20));
             });
 
             Ok(format!("{n}/3 USER32 hooks active (disjoint-rect coalescing)"))

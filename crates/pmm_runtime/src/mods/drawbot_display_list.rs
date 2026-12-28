@@ -18,7 +18,10 @@ const PROLOGUE_FILL_PATH: usize = 15;
 
 const MAX_PYRAMID_TILES: usize = 16;
 const TOP_BAR_H: f32 = 28.0;
-const SCROLLBAR_W: f32 = 26.0;
+// Premiere's right vertical scrollbar + border is ~28-30px wide; bottom horizontal scrollbar + border is ~24px tall.
+// Cropping tiles strictly inside these margins prevents the vertical scrollbar from EVER being baked into scaled tiles!
+const RIGHT_SB_W: f32 = 30.0;
+const BOT_SB_H: f32 = 26.0;
 const THEME_BG: [f32; 4] = [0.059, 0.067, 0.094, 1.0];
 
 #[repr(C)]
@@ -119,6 +122,7 @@ static ORIG_DC_END_DRAW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static HOOKED_VTBL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 
 static TIMELINE_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TIMELINE_VIEW_PTR: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TIMELINE_DC: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static REF_START_TICK: AtomicI64 = AtomicI64::new(0);
 static REF_ZOOM_SCALE_BITS: AtomicU64 = AtomicU64::new(0);
@@ -250,7 +254,7 @@ impl PyramidState {
             return (view_w, view_w, 999.0);
         }
         let hw = self.tiles[self.latest_idx].header_w;
-        let track_w = (view_w - SCROLLBAR_W - hw).max(64.0) as f64;
+        let track_w = (view_w - RIGHT_SB_W - hw).max(64.0) as f64;
         let ticks_per_px = zoom_scale * TICKS_PER_SEC;
         let end_tick = start_tick + track_w * ticks_per_px;
 
@@ -344,6 +348,32 @@ pub fn invalidate_pyramid() {
     PYRAMID_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
+pub fn timeline_hwnd() -> HWND {
+    TIMELINE_HWND.load(Ordering::Acquire)
+}
+
+/// Synchronously releases all held GPU ID2D1Bitmap1 tiles & swapchain on the UI thread before D2D teardown.
+pub unsafe fn release_all_now() {
+    PYRAMID_GEN.fetch_add(1, Ordering::AcqRel);
+    TIMELINE_VIEW_PTR.store(null_mut(), Ordering::Release);
+    SILENT_REPLAY_POSE.with(|p| *p.borrow_mut() = None);
+    ACTIVE_RECORD.with(|r| {
+        if let Some(old) = r.borrow_mut().take() {
+            com_release(old.cmd_list);
+            com_release(old.orig_target);
+        }
+    });
+    PYRAMID.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(mut pyr) = opt.take() {
+                pyr.clear_tiles();
+                com_release(pyr.swapchain);
+                pyr.swapchain = null_mut();
+            }
+        }
+    });
+}
+
 pub fn set_silent_replay_pose(pose: Option<(f64, f64)>) {
     SILENT_REPLAY_POSE.with(|p| *p.borrow_mut() = pose);
     if pose.is_some() {
@@ -370,14 +400,14 @@ pub fn compute_silent_precapture(
     if !ENABLED.load(Ordering::Relaxed) || hwnd.is_null() || !(target_scale > 0.0 && target_scale.is_finite()) {
         return None;
     }
-    // Rate-limit silent pre-captures (min 90ms apart) so empty timeline regions can never loop UpdateWindow
+    // Rate-limit silent pre-captures (min 45ms apart) so empty timeline regions can never loop UpdateWindow
     let mut freq: i64 = 1;
     unsafe { QueryPerformanceFrequency(&mut freq) };
     let now_qpc = qpc_now();
     let elapsed_ms = (now_qpc.saturating_sub(LAST_PRECAP_QPC.load(Ordering::Relaxed)) as u128
         * 1000)
         / (freq.max(1) as u128);
-    if elapsed_ms < 90 {
+    if elapsed_ms < 45 {
         return None;
     }
 
@@ -400,23 +430,34 @@ pub fn compute_silent_precapture(
             return None;
         }
 
+        let hw = pyr.tiles[pyr.latest_idx].header_w;
+        let track_w = (w - RIGHT_SB_W - hw).max(64.0) as f64;
+        let ticks_per_px = target_scale * TICKS_PER_SEC;
         let (left_gap, right_gap, best_zoom_in_ratio) = pyr.coverage_gap(target_start, target_scale, w);
 
-        // 1. Any edge uncovered (> 24px) during zoom-out or horizontal scroll -> silently pre-capture
-        //    with 22% extra overscan width so even further zooming stays edge-to-edge full!
-        if left_gap > 24.0 || right_gap > 24.0 {
-            let cap_scale = if left_gap > 24.0 && right_gap > 24.0 {
-                target_scale * 1.22
+        // 1. Look-ahead overscan pre-capture BEFORE any uncovered edge hits the screen (> 4px)!
+        if left_gap > 4.0 || right_gap > 4.0 {
+            if left_gap > 4.0 && right_gap > 4.0 {
+                // Zooming out: capture 1.60x wider overview in ONE tile -> zero empty edges & zero seams!
+                let cap_scale = target_scale * 1.60;
+                let delta_ticks = anchor_px * (target_scale - cap_scale) * TICKS_PER_SEC;
+                let cap_start = (target_start + delta_ticks).max(0.0).round() as i64;
+                return Some((cap_start, cap_scale));
+            } else if right_gap > 4.0 {
+                // Scrolling right: shift capture +55% viewport ahead so next 4-6 notches are seamless!
+                let lead_ticks = track_w * 0.55 * ticks_per_px;
+                let cap_start = (target_start + lead_ticks).max(0.0).round() as i64;
+                return Some((cap_start, target_scale));
             } else {
-                target_scale
-            };
-            let delta_ticks = anchor_px * (target_scale - cap_scale) * TICKS_PER_SEC;
-            let cap_start = (target_start + delta_ticks).max(0.0).round() as i64;
-            return Some((cap_start, cap_scale));
+                // Scrolling left: shift capture -55% viewport ahead so next 4-6 notches are seamless!
+                let lead_ticks = track_w * 0.55 * ticks_per_px;
+                let cap_start = (target_start - lead_ticks).max(0.0).round() as i64;
+                return Some((cap_start, target_scale));
+            }
         }
 
-        // 2. Deep zoom-in (> 1.55x stretched beyond sharpest cached tile) -> silently pre-capture crisp detail!
-        if best_zoom_in_ratio > 1.55 {
+        // 2. Crispness refresh on zoom-in (> 1.28x stretched -> prevents noticeable text stretching!)
+        if best_zoom_in_ratio > 1.28 {
             return Some((target_start.max(0.0).round() as i64, target_scale));
         }
 
@@ -434,6 +475,7 @@ pub fn notify_view_state(timeline_view: *mut c_void, start_tick: i64, zoom_scale
         REF_ZOOM_SCALE_BITS.store(zoom_scale.to_bits(), Ordering::Relaxed);
     }
     if !timeline_view.is_null() {
+        TIMELINE_VIEW_PTR.store(timeline_view, Ordering::Release);
         unsafe {
             let hw = *((timeline_view as *const u8).add(0x1A8) as *const i32);
             if hw >= 80 && hw <= 1200 {
@@ -449,19 +491,24 @@ pub fn set_timeline_hwnd(hwnd: HWND) {
     }
 }
 
-pub fn on_begin_paint(hwnd: HWND, paint_w: i32, paint_h: i32) {
+pub fn on_begin_paint(hwnd: HWND, r: RECT, is_simple_rgn: bool) {
     if ENABLED.load(Ordering::Relaxed) {
         let mut is_full = false;
-        if !hwnd.is_null() && paint_w > 0 && paint_h > 0 {
+        if is_simple_rgn && !hwnd.is_null() && r.right > r.left && r.bottom > r.top {
             let mut rc = RECT::default();
             unsafe {
                 if GetClientRect(hwnd, &mut rc) != 0 {
                     let cw = rc.right - rc.left;
                     let ch = rc.bottom - rc.top;
+                    // MUST be a SIMPLEREGION covering the ENTIRE client area from (0,0) to (cw,ch)
+                    // so COMPLEXREGION bounding boxes (Alt+Tab, hover) or partial track-only repaints
+                    // NEVER clear a tile bitmap and wipe out clips, Track Headers, or the Timecode Ruler!
                     is_full = cw >= 200
                         && ch >= 120
-                        && paint_w * 4 >= cw * 3
-                        && paint_h * 4 >= ch * 3;
+                        && r.left <= 2
+                        && r.top <= 2
+                        && r.right >= cw - 2
+                        && r.bottom >= ch - 2;
                 }
             }
         }
@@ -575,7 +622,31 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
         return;
     }
 
-    let sc = f64::from_bits(REF_ZOOM_SCALE_BITS.load(Ordering::Relaxed));
+    // Read LIVE ground-truth (start_tick, zoom_scale, header_w) directly from Premiere's TimelineView
+    // at BeginDraw time so silent pre-captures, scrollbar drags, and clamped bounds NEVER desync tile coords!
+    let view_ptr = TIMELINE_VIEW_PTR.load(Ordering::Acquire);
+    let (live_start, sc, live_hw) = if !view_ptr.is_null() {
+        let s = *((view_ptr as *const u8).add(0x1C8) as *const i64);
+        let z = *((view_ptr as *const u8).add(0x1D0) as *const f64);
+        let hw = *((view_ptr as *const u8).add(0x1A8) as *const i32);
+        if z > 0.0 && z.is_finite() {
+            REF_START_TICK.store(s, Ordering::Relaxed);
+            REF_ZOOM_SCALE_BITS.store(z.to_bits(), Ordering::Relaxed);
+        }
+        let eff_hw = if (80..=1200).contains(&hw) {
+            REF_HEADER_W.store(hw as u32, Ordering::Relaxed);
+            hw as f32
+        } else {
+            REF_HEADER_W.load(Ordering::Relaxed) as f32
+        };
+        (s as f64, z, eff_hw)
+    } else {
+        (
+            REF_START_TICK.load(Ordering::Relaxed) as f64,
+            f64::from_bits(REF_ZOOM_SCALE_BITS.load(Ordering::Relaxed)),
+            REF_HEADER_W.load(Ordering::Relaxed) as f32,
+        )
+    };
     if !(sc > 0.0 && sc.is_finite()) {
         return;
     }
@@ -634,8 +705,6 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
         {
             set_target(dc11, tile_bmp);
             clear_fn(dc11, &THEME_BG);
-            let st = REF_START_TICK.load(Ordering::Relaxed) as f64;
-            let hw = REF_HEADER_W.load(Ordering::Relaxed) as f32;
             ACTIVE_RECORD.with(|r| {
                 if let Some(old) = r.borrow_mut().take() {
                     com_release(old.cmd_list);
@@ -645,9 +714,9 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
                     dc,
                     orig_target,
                     cmd_list: tile_bmp, // GPU ID2D1Bitmap1 texture (0.05 ms blit vs 8 ms vector CommandList!)
-                    ref_start_tick: st,
+                    ref_start_tick: live_start,
                     ref_zoom_scale: sc,
-                    header_w: hw,
+                    header_w: live_hw,
                     view_w: vw,
                     view_h: vh,
                     draw_calls: 0,
@@ -682,8 +751,8 @@ unsafe fn draw_pyramid_layers(
     let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
     let latest_cl = pyr.tiles[pyr.latest_idx].cmd_list;
     let hw = pyr.tiles[pyr.latest_idx].header_w.clamp(80.0, w * 0.5);
-    let track_r = (w - SCROLLBAR_W).max(hw + 32.0);
-    let track_b = (h - SCROLLBAR_W).max(TOP_BAR_H + 32.0);
+    let track_r = (w - RIGHT_SB_W).max(hw + 32.0);
+    let track_b = (h - BOT_SB_H).max(TOP_BAR_H + 32.0);
 
     set_xform(dc11, &identity);
 
@@ -763,7 +832,9 @@ unsafe fn draw_pyramid_layers(
         set_xform(dc11, &mat);
         let src_rc = [t.header_w, TOP_BAR_H, t.track_r, t.track_b];
         let src_off = [t.header_w, TOP_BAR_H];
-        draw_img(dc11, t.cmd_list, &src_off, &src_rc, 1, 0);
+        // Use hardware anisotropic filtering when downscaling (< 1.0x) for crisp text & waveforms
+        let interp = if scale_x < 0.99 { 4u32 } else { 1u32 };
+        draw_img(dc11, t.cmd_list, &src_off, &src_rc, interp, 0);
         set_xform(dc11, &identity);
         pop_clip(dc11);
     };
@@ -794,7 +865,7 @@ unsafe fn draw_pyramid_layers(
                 }
                 let cov = (t.end_tick.min(gap_end_tick) - t.start_tick.max(start_tick))
                     / (gap_end_tick - start_tick).max(1.0);
-                let score = cov * 4.0 - scale_x.ln().abs();
+                let score = cov * 4.0 - scale_x.ln().abs() * 3.0;
                 if best_l.map_or(true, |(_, bs)| score > bs) {
                     best_l = Some((idx, score));
                 }
@@ -818,7 +889,7 @@ unsafe fn draw_pyramid_layers(
                 }
                 let cov = (t.end_tick.min(end_tick) - t.start_tick.max(gap_start_tick))
                     / (end_tick - gap_start_tick).max(1.0);
-                let score = cov * 4.0 - scale_x.ln().abs();
+                let score = cov * 4.0 - scale_x.ln().abs() * 3.0;
                 if best_r.map_or(true, |(_, bs)| score > bs) {
                     best_r = Some((idx, score));
                 }
@@ -907,11 +978,13 @@ unsafe extern "system" fn hook_DcEndDraw(
 
         // Insert into GPU Tile Pyramid BEFORE presenting so silent pre-capture can immediately
         // composite the full pyramid (including this brand-new wide tile!) at the smooth animation pose!
-        let accepted = hr_close >= 0 && rec.draw_calls >= 40;
+        // Note: CURRENT_PAINT_IS_FULL already verified rcPaint >= 75% of client area, so even sparse/empty
+        // timeline sections (draws >= 4) capture cleanly without rejecting and looping pre-capture!
+        let accepted = hr_close >= 0 && rec.draw_calls >= 4;
         if accepted {
             let hw = rec.header_w.clamp(80.0, rec.view_w * 0.5);
-            let track_r = (rec.view_w - SCROLLBAR_W).max(hw + 32.0);
-            let track_b = (rec.view_h - SCROLLBAR_W).max(TOP_BAR_H + 32.0);
+            let track_r = (rec.view_w - RIGHT_SB_W).max(hw + 32.0);
+            let track_b = (rec.view_h - BOT_SB_H).max(TOP_BAR_H + 32.0);
             let end_tick =
                 rec.ref_start_tick + ((track_r - hw) as f64) * rec.ref_zoom_scale * TICKS_PER_SEC;
             let hwnd = TIMELINE_HWND.load(Ordering::Acquire);

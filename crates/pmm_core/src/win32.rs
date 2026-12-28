@@ -16,6 +16,7 @@ pub type HMODULE = *mut c_void;
 pub type HINSTANCE = *mut c_void;
 pub type HRGN = *mut c_void;
 
+pub const DLL_PROCESS_DETACH: DWORD = 0;
 pub const DLL_PROCESS_ATTACH: DWORD = 1;
 pub const PAGE_READWRITE: DWORD = 0x04;
 pub const PAGE_EXECUTE_READWRITE: DWORD = 0x40;
@@ -30,6 +31,7 @@ pub const INFINITE: DWORD = 0xFFFF_FFFF;
 
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_PAINT: UINT = 0x000F;
+pub const WM_QUIT: UINT = 0x0012;
 pub const WM_DISPLAYCHANGE: UINT = 0x007E;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_TIMER: UINT = 0x0113;
@@ -259,6 +261,7 @@ extern "system" {
     pub fn EnumWindows(lpEnumFunc: *const c_void, lParam: LPARAM) -> BOOL;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
+    pub fn GetUpdateRgn(hWnd: HWND, hRgn: HRGN, bErase: BOOL) -> i32;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
@@ -299,6 +302,7 @@ pub struct SIZE {
 extern "system" {
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
+    pub fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
     pub fn CreateDIBSection(
         hdc: HDC,
         pbmi: *const BITMAPINFO,

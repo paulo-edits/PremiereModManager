@@ -1,7 +1,6 @@
 #![allow(non_snake_case)]
 
-use crate::mods::drawbot_display_list;
-use crate::mods::gpu_timeline;
+use crate::mods::{drawbot_display_list, gpu_timeline, redraw_coalescer};
 use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::win32::*;
@@ -151,6 +150,7 @@ pub fn cancel_animations() {
 
     unsafe {
         if let Some((view, tick, scale)) = commit {
+            redraw_coalescer::clear_burst();
             let p = TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire);
             if !p.is_null() {
                 let tramp: FnSetViewRange = std::mem::transmute(p);
@@ -187,6 +187,10 @@ unsafe fn drive_display_list_frame(
                 let tramp: FnSetViewRange = std::mem::transmute(tramp_p);
                 drawbot_display_list::set_silent_replay_pose(Some((cur_start, cur_scale)));
                 tramp(view, cap_start, cap_scale, 1, 1);
+                // Sync ground-truth Premiere view state (already clamped by SetViewRange) before UpdateWindow!
+                let actual_start = *((view as *const u8).add(0x1C8) as *const i64);
+                let actual_scale = *((view as *const u8).add(0x1D0) as *const f64);
+                drawbot_display_list::notify_view_state(view, actual_start, actual_scale);
                 InvalidateRect(hwnd, null(), 0);
                 UpdateWindow(hwnd);
                 drawbot_display_list::set_silent_replay_pose(None);
@@ -311,6 +315,10 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
             return;
         }
         tramp(this, &next_scale, &anchor_raw);
+        // If pyramid has no tiles yet, force a full-client (0,0)-(W,H) paint so Tile #1 captures with intact Ruler & Headers!
+        if drawbot_display_list::is_enabled() && !hwnd.is_null() {
+            InvalidateRect(hwnd, null(), 0);
+        }
         ANIM.with(|c| c.borrow_mut().in_callback = false);
     } else {
         tramp(this, new_scale_ptr, anchor_ptr);
@@ -415,6 +423,9 @@ unsafe extern "system" fn hook_SetViewRange(
             return;
         }
         tramp(this, next_tick.round() as i64, zoom_scale, notify, redraw);
+        if drawbot_display_list::is_enabled() && !hwnd.is_null() {
+            InvalidateRect(hwnd, null(), 0);
+        }
         ANIM.with(|c| c.borrow_mut().in_callback = false);
     } else {
         tramp(this, start_tick, zoom_scale, notify, redraw);
@@ -441,14 +452,14 @@ pub unsafe fn on_ui_timer_tick() {
             .as_secs_f64()
             .clamp(0.004, 0.050);
         st.last_tick = now;
-        let alpha = 1.0 - (-24.0 * dt).exp();
+        let alpha = 1.0 - (-28.0 * dt).exp();
 
-        let idle_timeout = now.duration_since(st.last_input).as_millis() > 210;
+        let idle_timeout = now.duration_since(st.last_input).as_millis() > 145;
 
         if st.zoom_active {
             let diff = st.zoom_target_log - st.zoom_cur_log;
             let prev_scale = st.zoom_cur_log.exp();
-            let done = diff.abs() < 0.004 || idle_timeout;
+            let done = diff.abs() < 0.007 || idle_timeout;
             let next_log = if done {
                 st.zoom_active = false;
                 st.zoom_target_log
@@ -566,10 +577,11 @@ pub unsafe fn on_ui_timer_tick() {
             ANIM.with(|c| c.borrow_mut().in_callback = false);
         }
         Step::GpuCommit(view, start_tick, scale) => {
+            redraw_coalescer::clear_burst();
             let tramp: FnSetViewRange =
                 std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
             tramp(view, start_tick, scale, 1, 1);
-            // Force a full-client repaint after commit so drawbot_display_list captures a fresh full-viewport CommandList!
+            // Force a full-client repaint after commit so drawbot_display_list captures a fresh full-viewport GPU tile!
             let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
             if drawbot_display_list::is_enabled() && !hwnd.is_null() {
                 InvalidateRect(hwnd, null(), 0);

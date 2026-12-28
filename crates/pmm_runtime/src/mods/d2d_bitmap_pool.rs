@@ -3,7 +3,8 @@
 use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::{log_line, Mod, ModContext};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -15,9 +16,30 @@ const SIG_CREATE_D2D_BITMAP: &str =
     "4C 89 44 24 18 48 89 54 24 10 53 56 57 48 83 EC 30 49 8B F8 48 8B DA 33 C0 89 44 24 20 48 89 02";
 const PROLOGUE_LEN: usize = 17;
 
-const MAX_POOL_ENTRIES: usize = 192;
-const MAX_POOL_VRAM_BYTES: usize = 64 * 1024 * 1024; // 64 MB hard VRAM cap
+const MAX_POOL_ENTRIES: usize = 512;
+const MAX_POOL_VRAM_BYTES: usize = 256 * 1024 * 1024; // 256 MB VRAM cap
 const MAX_CONTENT_HASH_BYTES: usize = 65_536; // full pixel hash for <= 64 KB bitmaps
+
+#[repr(C)]
+struct D2D1RectU {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+}
+
+#[repr(C)]
+struct D2D1PixelFormat {
+    format: u32,
+    alpha_mode: u32,
+}
+
+#[repr(C)]
+struct D2D1BitmapProperties {
+    pixel_format: D2D1PixelFormat,
+    dpi_x: f32,
+    dpi_y: f32,
+}
 
 type FnCreateD2DBitmap =
     unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> *mut *mut c_void;
@@ -25,16 +47,57 @@ type FnComAddRef = unsafe extern "system" fn(*mut c_void) -> u32;
 type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
 // ID2D1Bitmap::CopyFromMemory (vtable[10] = +0x50)
 type FnCopyFromMemory =
-    unsafe extern "system" fn(*mut c_void, *const c_void, *const u8, u32) -> i32;
+    unsafe extern "system" fn(*mut c_void, *const D2D1RectU, *const u8, u32) -> i32;
+// ID2D1RenderTarget::CreateBitmap (vtable[4] = +0x20)
+type FnRtCreateBitmap = unsafe extern "system" fn(
+    *mut c_void,
+    u64, // D2D1_SIZE_U packed (w | (h << 32))
+    *const c_void,
+    u32,
+    *const D2D1BitmapProperties,
+    *mut *mut c_void,
+) -> i32;
 
 static TRAMP_CREATE_D2D_BITMAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static POOL_GEN: AtomicU64 = AtomicU64::new(1);
 static TOTAL_CALLS: AtomicU64 = AtomicU64::new(0);
 static CONTENT_HITS: AtomicU64 = AtomicU64::new(0);
 static POOL_REUSES: AtomicU64 = AtomicU64::new(0);
+static BUCKET_REUSES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static IN_DRAW_IMAGE: Cell<bool> = const { Cell::new(false) };
+    static BUCKETED_BMPS: RefCell<HashSet<usize>> = RefCell::new(HashSet::with_capacity(512));
+    static TLS_POOL: RefCell<ThreadBitmapPool> = RefCell::new(ThreadBitmapPool::new());
+}
+
+pub fn set_in_draw_image(v: bool) -> bool {
+    IN_DRAW_IMAGE.with(|c| {
+        let prev = c.get();
+        c.set(v);
+        prev
+    })
+}
+
+pub fn is_bucketed_bitmap(bmp: *mut c_void) -> bool {
+    if bmp.is_null() {
+        return false;
+    }
+    BUCKETED_BMPS.with(|s| s.borrow().contains(&(bmp as usize)))
+}
 
 pub fn invalidate_bitmap_pool() {
     POOL_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Synchronously releases all held ID2D1Bitmap COM references on the UI thread before D2D teardown.
+pub unsafe fn release_all_now() {
+    POOL_GEN.fetch_add(1, Ordering::AcqRel);
+    TLS_POOL.with(|cell| {
+        if let Ok(mut pool) = cell.try_borrow_mut() {
+            pool.clear();
+        }
+    });
 }
 
 #[inline]
@@ -67,10 +130,22 @@ unsafe fn com_is_exclusively_owned(obj: *mut c_void) -> bool {
 }
 
 #[inline]
-unsafe fn d2d_copy_from_memory(bitmap: *mut c_void, data: *const u8, pitch: u32) -> i32 {
+unsafe fn d2d_copy_from_memory_rect(
+    bitmap: *mut c_void,
+    w: u32,
+    h: u32,
+    data: *const u8,
+    pitch: u32,
+) -> i32 {
     let vtbl = *(bitmap as *const *const *const c_void);
     let f: FnCopyFromMemory = std::mem::transmute(*vtbl.add(10)); // +0x50
-    f(bitmap, null(), data, pitch)
+    let dst = D2D1RectU {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
+    f(bitmap, &dst, data, pitch)
 }
 
 #[inline]
@@ -94,7 +169,6 @@ fn hash_pixels(w: u32, h: u32, fmt: u32, stride: u32, data: &[u8]) -> u64 {
 }
 
 /// Converts supported Drawbot pixel formats to 32bppPBGRA into `scratch`.
-/// Returns `Some((ptr, pitch))` if supported, or `None` to fall back to WIC.
 unsafe fn prepare_pbgra<'a>(
     w: u32,
     h: u32,
@@ -108,9 +182,7 @@ unsafe fn prepare_pbgra<'a>(
         return None;
     }
     match fmt {
-        // enum 7 = 32bppPBGRA — native Direct2D format, zero copy!
         7 => Some((src, stride)),
-        // enum 3 = 32bppBGR (alpha = 0xFF)
         3 => {
             let total = row_bytes.checked_mul(h as usize)?;
             scratch.resize(total, 0);
@@ -126,7 +198,6 @@ unsafe fn prepare_pbgra<'a>(
             }
             Some((scratch.as_ptr(), row_bytes as u32))
         }
-        // enum 6 = 32bppBGRA (premultiply RGB by A)
         6 => {
             let total = row_bytes.checked_mul(h as usize)?;
             scratch.resize(total, 0);
@@ -143,7 +214,6 @@ unsafe fn prepare_pbgra<'a>(
             }
             Some((scratch.as_ptr(), row_bytes as u32))
         }
-        // enum 5 = 32bppPRGBA (swap R <-> B)
         5 => {
             let total = row_bytes.checked_mul(h as usize)?;
             scratch.resize(total, 0);
@@ -159,7 +229,6 @@ unsafe fn prepare_pbgra<'a>(
             }
             Some((scratch.as_ptr(), row_bytes as u32))
         }
-        // enum 4 = 32bppRGBA (swap R <-> B + premultiply)
         4 => {
             let total = row_bytes.checked_mul(h as usize)?;
             scratch.resize(total, 0);
@@ -180,10 +249,23 @@ unsafe fn prepare_pbgra<'a>(
     }
 }
 
+#[inline]
+fn bucket_dim_w(w: u32) -> u32 {
+    ((w + 63) & !63).max(64)
+}
+
+#[inline]
+fn bucket_dim_h(h: u32) -> u32 {
+    ((h + 15) & !15).max(16)
+}
+
 struct PoolEntry {
     rt: usize,
-    w: u32,
-    h: u32,
+    alloc_w: u32,
+    alloc_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    bucketed: bool,
     fmt: u32,
     content_hash: Option<u64>,
     vram_bytes: usize,
@@ -211,6 +293,7 @@ impl ThreadBitmapPool {
     }
 
     unsafe fn clear(&mut self) {
+        BUCKETED_BMPS.with(|s| s.borrow_mut().clear());
         for e in self.entries.drain(..) {
             com_release(e.bitmap);
         }
@@ -230,7 +313,6 @@ impl ThreadBitmapPool {
             || self.total_vram.saturating_add(incoming_bytes) > MAX_POOL_VRAM_BYTES)
             && !self.entries.is_empty()
         {
-            // Prefer evicting oldest exclusively-owned entry, else oldest entry overall
             let mut victim = 0usize;
             let mut best_stamp = u64::MAX;
             for (i, e) in self.entries.iter().enumerate() {
@@ -241,62 +323,136 @@ impl ThreadBitmapPool {
             }
             let removed = self.entries.swap_remove(victim);
             self.total_vram = self.total_vram.saturating_sub(removed.vram_bytes);
+            if removed.bucketed {
+                BUCKETED_BMPS.with(|s| {
+                    s.borrow_mut().remove(&(removed.bitmap as usize));
+                });
+            }
             com_release(removed.bitmap);
         }
     }
 
-    /// Try Path A (exact content match) then Path B (reuse exclusively-owned VRAM texture via CopyFromMemory).
     unsafe fn try_acquire(
         &mut self,
-        rt: usize,
+        rt: *mut c_void,
         w: u32,
         h: u32,
         fmt: u32,
         stride: u32,
         pixel_data: *const u8,
         content_hash: Option<u64>,
-    ) -> Option<(*mut c_void, bool)> {
+        allow_bucket: bool,
+    ) -> Option<(*mut c_void, u8)> {
         self.check_gen();
+        let rt_key = rt as usize;
 
-        // Path A: Content-addressable hit (identical pixels — zero alloc AND zero upload!)
         if let Some(ch) = content_hash {
             for e in self.entries.iter_mut() {
-                if e.rt == rt && e.w == w && e.h == h && e.fmt == fmt && e.content_hash == Some(ch) {
+                if e.rt == rt_key
+                    && e.logical_w == w
+                    && e.logical_h == h
+                    && e.fmt == fmt
+                    && e.content_hash == Some(ch)
+                    && (!e.bucketed || allow_bucket)
+                {
                     self.clock += 1;
                     e.stamp = self.clock;
                     com_add_ref(e.bitmap);
-                    return Some((e.bitmap, true));
+                    return Some((e.bitmap, 0));
                 }
             }
         }
 
-        // Path B: Size-matched VRAM texture pool (reuse any exclusively-owned bitmap via CopyFromMemory!)
-        if !pixel_data.is_null() {
-            let mut candidate: Option<usize> = None;
+        if pixel_data.is_null() {
+            return None;
+        }
+
+        let mut candidate: Option<(usize, bool)> = None;
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.rt == rt_key
+                && e.alloc_w == w
+                && e.alloc_h == h
+                && (!e.bucketed || allow_bucket)
+                && com_is_exclusively_owned(e.bitmap)
+            {
+                candidate = Some((i, false));
+                break;
+            }
+        }
+
+        if candidate.is_none() && allow_bucket && w <= 4096 && h <= 1024 {
+            let bw = bucket_dim_w(w);
+            let bh = bucket_dim_h(h);
             for (i, e) in self.entries.iter().enumerate() {
-                if e.rt == rt && e.w == w && e.h == h && com_is_exclusively_owned(e.bitmap) {
-                    candidate = Some(i);
+                if e.rt == rt_key
+                    && e.bucketed
+                    && e.alloc_w == bw
+                    && e.alloc_h == bh
+                    && com_is_exclusively_owned(e.bitmap)
+                {
+                    candidate = Some((i, true));
                     break;
                 }
             }
-            if let Some(idx) = candidate {
+        }
+
+        if let Some((idx, is_bucket_reuse)) = candidate {
+            if let Some((pbgra_ptr, pbgra_pitch)) =
+                prepare_pbgra(w, h, fmt, stride, pixel_data, &mut self.scratch)
+            {
+                let bmp = self.entries[idx].bitmap;
+                let hr = d2d_copy_from_memory_rect(bmp, w, h, pbgra_ptr, pbgra_pitch);
+                if hr >= 0 {
+                    self.clock += 1;
+                    self.entries[idx].logical_w = w;
+                    self.entries[idx].logical_h = h;
+                    self.entries[idx].fmt = fmt;
+                    self.entries[idx].content_hash = content_hash;
+                    self.entries[idx].stamp = self.clock;
+                    com_add_ref(bmp);
+                    return Some((bmp, if is_bucket_reuse { 2 } else { 1 }));
+                } else {
+                    let removed = self.entries.swap_remove(idx);
+                    self.total_vram = self.total_vram.saturating_sub(removed.vram_bytes);
+                    if removed.bucketed {
+                        BUCKETED_BMPS.with(|s| {
+                            s.borrow_mut().remove(&(removed.bitmap as usize));
+                        });
+                    }
+                    com_release(removed.bitmap);
+                }
+            }
+        }
+
+        if allow_bucket && w <= 4096 && h <= 1024 {
+            let bw = bucket_dim_w(w);
+            let bh = bucket_dim_h(h);
+            if bw != w || bh != h {
                 if let Some((pbgra_ptr, pbgra_pitch)) =
                     prepare_pbgra(w, h, fmt, stride, pixel_data, &mut self.scratch)
                 {
-                    let bmp = self.entries[idx].bitmap;
-                    let hr = d2d_copy_from_memory(bmp, pbgra_ptr, pbgra_pitch);
-                    if hr >= 0 {
-                        self.clock += 1;
-                        self.entries[idx].fmt = fmt;
-                        self.entries[idx].content_hash = content_hash;
-                        self.entries[idx].stamp = self.clock;
-                        com_add_ref(bmp);
-                        return Some((bmp, false));
-                    } else {
-                        // Target likely lost/recreated; drop stale entry and fall back to trampoline
-                        let removed = self.entries.swap_remove(idx);
-                        self.total_vram = self.total_vram.saturating_sub(removed.vram_bytes);
-                        com_release(removed.bitmap);
+                    let vtbl = *(rt as *const *const *const c_void);
+                    let create_bmp: FnRtCreateBitmap = std::mem::transmute(*vtbl.add(4));
+                    let props = D2D1BitmapProperties {
+                        pixel_format: D2D1PixelFormat {
+                            format: 87,    // DXGI_FORMAT_B8G8R8A8_UNORM
+                            alpha_mode: 1, // D2D1_ALPHA_MODE_PREMULTIPLIED
+                        },
+                        dpi_x: 96.0,
+                        dpi_y: 96.0,
+                    };
+                    let packed = (bw as u64) | ((bh as u64) << 32);
+                    let mut bmp: *mut c_void = null_mut();
+                    if create_bmp(rt, packed, null(), 0, &props, &mut bmp) >= 0 && !bmp.is_null() {
+                        if d2d_copy_from_memory_rect(bmp, w, h, pbgra_ptr, pbgra_pitch) >= 0 {
+                            BUCKETED_BMPS.with(|s| {
+                                s.borrow_mut().insert(bmp as usize);
+                            });
+                            self.store(rt_key, bw, bh, w, h, true, fmt, content_hash, bmp);
+                            return Some((bmp, 3));
+                        } else {
+                            com_release(bmp);
+                        }
                     }
                 }
             }
@@ -308,13 +464,18 @@ impl ThreadBitmapPool {
     unsafe fn store(
         &mut self,
         rt: usize,
-        w: u32,
-        h: u32,
+        alloc_w: u32,
+        alloc_h: u32,
+        logical_w: u32,
+        logical_h: u32,
+        bucketed: bool,
         fmt: u32,
         content_hash: Option<u64>,
         bitmap: *mut c_void,
     ) {
-        let vram_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let vram_bytes = (alloc_w as usize)
+            .saturating_mul(alloc_h as usize)
+            .saturating_mul(4);
         if vram_bytes == 0 || vram_bytes > MAX_POOL_VRAM_BYTES / 4 {
             return;
         }
@@ -324,8 +485,11 @@ impl ThreadBitmapPool {
         self.total_vram = self.total_vram.saturating_add(vram_bytes);
         self.entries.push(PoolEntry {
             rt,
-            w,
-            h,
+            alloc_w,
+            alloc_h,
+            logical_w,
+            logical_h,
+            bucketed,
             fmt,
             content_hash,
             vram_bytes,
@@ -333,14 +497,6 @@ impl ThreadBitmapPool {
             stamp: self.clock,
         });
     }
-}
-
-// Note: Do NOT call COM Release() inside TLS Drop — during ExitProcess, D2D1/D3D11
-// may already be torn down, which triggers Adobe Crash Reporter on exit.
-// Runtime LRU eviction and WM_DISPLAYCHANGE/WM_DPICHANGED still release COM refs cleanly.
-
-thread_local! {
-    static TLS_POOL: RefCell<ThreadBitmapPool> = RefCell::new(ThreadBitmapPool::new());
 }
 
 unsafe extern "system" fn hook_CreateD2DBitmap(
@@ -372,61 +528,68 @@ unsafe extern "system" fn hook_CreateD2DBitmap(
     }
 
     let buf_bytes = (stride as usize).saturating_mul(h as usize);
-    let content_hash = if !pixel_data.is_null() && buf_bytes > 0 && buf_bytes <= MAX_CONTENT_HASH_BYTES {
-        Some(hash_pixels(
-            w,
-            h,
-            fmt,
-            stride,
-            std::slice::from_raw_parts(pixel_data, buf_bytes),
-        ))
-    } else {
-        None
-    };
+    let content_hash =
+        if !pixel_data.is_null() && buf_bytes > 0 && buf_bytes <= MAX_CONTENT_HASH_BYTES {
+            Some(hash_pixels(
+                w,
+                h,
+                fmt,
+                stride,
+                std::slice::from_raw_parts(pixel_data, buf_bytes),
+            ))
+        } else {
+            None
+        };
 
+    let allow_bucket = IN_DRAW_IMAGE.with(|c| c.get());
     let total = TOTAL_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
 
     let acquired = TLS_POOL.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
-            pool.try_acquire(rt as usize, w, h, fmt, stride, pixel_data, content_hash)
+            pool.try_acquire(rt, w, h, fmt, stride, pixel_data, content_hash, allow_bucket)
         } else {
             None
         }
     });
 
-    if let Some((bmp, is_content_hit)) = acquired {
+    if let Some((bmp, kind)) = acquired {
         *out_bitmap = bmp;
-        // Original function consumes the caller's com_ptr<ID2D1RenderTarget> in *rt_ptr
         com_release(rt);
 
-        let ch = if is_content_hit {
-            CONTENT_HITS.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            CONTENT_HITS.load(Ordering::Relaxed)
-        };
-        let pr = if !is_content_hit {
-            POOL_REUSES.fetch_add(1, Ordering::Relaxed) + 1
-        } else {
-            POOL_REUSES.load(Ordering::Relaxed)
-        };
-        let saved = ch + pr;
-        if saved % 250 == 0 {
-            let pct = (saved as f64 / total as f64) * 100.0;
-            log_line(
-                "d2d_bitmap_pool",
-                &format!("avoided {saved}/{total} GPU allocs ({pct:.1}%: {ch} content-hits, {pr} VRAM-reuses)"),
-            );
+        if kind != 3 {
+            let ch = if kind == 0 {
+                CONTENT_HITS.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                CONTENT_HITS.load(Ordering::Relaxed)
+            };
+            let pr = if kind == 1 || kind == 2 {
+                POOL_REUSES.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                POOL_REUSES.load(Ordering::Relaxed)
+            };
+            let br = if kind == 2 {
+                BUCKET_REUSES.fetch_add(1, Ordering::Relaxed) + 1
+            } else {
+                BUCKET_REUSES.load(Ordering::Relaxed)
+            };
+            let saved = ch + pr;
+            if saved % 500 == 0 {
+                let pct = (saved as f64 / total as f64) * 100.0;
+                log_line(
+                    "d2d_bitmap_pool",
+                    &format!("avoided {saved}/{total} GPU allocs ({pct:.1}%: {ch} content, {pr} reuse [{br} bucketed])"),
+                );
+            }
         }
         return out_bitmap;
     }
 
-    // Cache/pool miss: let Premiere create the ID2D1Bitmap, then retain a ref in our pool
     let ret = tramp(this, out_bitmap, rt_ptr);
     let created = *out_bitmap;
     if !created.is_null() {
         TLS_POOL.with(|cell| {
             if let Ok(mut pool) = cell.try_borrow_mut() {
-                pool.store(rt as usize, w, h, fmt, content_hash, created);
+                pool.store(rt as usize, w, h, w, h, false, fmt, content_hash, created);
             }
         });
     }
@@ -441,7 +604,7 @@ impl Mod for D2DBitmapPoolMod {
     }
 
     fn name(&self) -> &'static str {
-        "Direct2D ID2D1Bitmap Content Cache & VRAM Texture Pool (AOB)"
+        "Direct2D Bucketed 64x16 VRAM Texture Pool & Content Cache (AOB)"
     }
 
     fn init(&self, ctx: &ModContext) -> Result<String, String> {
@@ -467,7 +630,7 @@ impl Mod for D2DBitmapPoolMod {
             }
             let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
             Ok(format!(
-                "CreateD2DBitmap(+0x{rva:X}), 192-slot / 64MB VRAM pool + content cache"
+                "CreateD2DBitmap(+0x{rva:X}), 512-slot / 256MB 64x16 bucketed VRAM pool"
             ))
         }
     }

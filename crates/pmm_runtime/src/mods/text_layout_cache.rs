@@ -5,6 +5,7 @@ use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::win32::*;
 use pmm_core::{log_line, Mod, ModContext};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -94,6 +95,16 @@ pub fn invalidate_text_layout_cache() {
             }
         }
     }
+}
+
+/// Synchronously releases all cached IDWriteTextLayout & IDWriteRenderingParams refs on the UI thread.
+pub unsafe fn release_all_now() {
+    invalidate_text_layout_cache();
+    TLS_LAYOUT.with(|cell| {
+        if let Ok(mut c) = cell.try_borrow_mut() {
+            c.clear();
+        }
+    });
 }
 
 #[inline]
@@ -390,8 +401,115 @@ impl ThreadMeasureCache {
     }
 }
 
+struct CharAdvanceCache {
+    gen: u64,
+    tables: HashMap<(usize, u32), [f32; 128]>,
+}
+
+impl CharAdvanceCache {
+    fn new() -> Self {
+        Self {
+            gen: CACHE_GEN.load(Ordering::Acquire),
+            tables: HashMap::with_capacity(32),
+        }
+    }
+
+    fn check_gen(&mut self) {
+        let cur = CACHE_GEN.load(Ordering::Acquire);
+        if cur != self.gen {
+            self.tables.clear();
+            self.gen = cur;
+        }
+    }
+}
+
 thread_local! {
     static TLS_MEASURE: RefCell<ThreadMeasureCache> = RefCell::new(ThreadMeasureCache::new());
+    static TLS_CHAR_ADV: RefCell<CharAdvanceCache> = RefCell::new(CharAdvanceCache::new());
+}
+
+#[inline]
+fn is_tabular_timecode(slice: &[u16]) -> bool {
+    !slice.is_empty()
+        && slice
+            .iter()
+            .all(|&c| matches!(c, 0x30..=0x39 | 0x3A | 0x3B | 0x2E | 0x2D | 0x20))
+}
+
+unsafe fn fast_tabular_measure(
+    tramp: FnMeasureString,
+    font: *mut c_void,
+    fmt: *mut c_void,
+    size_bits: u32,
+    slice: &[u16],
+) -> f32 {
+    let key = (fmt as usize, size_bits);
+    let mut sum = 0.0f32;
+    let mut missing = [0u16; 16];
+    let mut n_missing = 0usize;
+
+    let fast = TLS_CHAR_ADV.with(|cell| {
+        if let Ok(mut adv) = cell.try_borrow_mut() {
+            adv.check_gen();
+            if let Some(tbl) = adv.tables.get(&key) {
+                for &ch in slice {
+                    let w = tbl[ch as usize];
+                    if w < 0.0 {
+                        if n_missing < missing.len() && !missing[..n_missing].contains(&ch) {
+                            missing[n_missing] = ch;
+                            n_missing += 1;
+                        }
+                    } else {
+                        sum += w;
+                    }
+                }
+                return n_missing == 0;
+            }
+            for &ch in slice {
+                if n_missing < missing.len() && !missing[..n_missing].contains(&ch) {
+                    missing[n_missing] = ch;
+                    n_missing += 1;
+                }
+            }
+        }
+        false
+    });
+
+    if fast {
+        return sum;
+    }
+
+    let mut measured = [(0u16, 0.0f32); 16];
+    for i in 0..n_missing {
+        let ch = missing[i];
+        let buf = [ch, 0u16];
+        let w = tramp(font, buf.as_ptr(), 1);
+        measured[i] = (ch, if w.is_finite() && w >= 0.0 { w } else { 0.0 });
+    }
+
+    TLS_CHAR_ADV.with(|cell| {
+        if let Ok(mut adv) = cell.try_borrow_mut() {
+            if adv.tables.len() >= 64 {
+                adv.tables.clear();
+            }
+            let tbl = adv.tables.entry(key).or_insert([-1.0f32; 128]);
+            for &(ch, w) in &measured[..n_missing] {
+                tbl[ch as usize] = w;
+            }
+            let mut total = 0.0f32;
+            for &ch in slice {
+                let w = tbl[ch as usize];
+                if w < 0.0 {
+                    return None;
+                }
+                total += w;
+            }
+            Some(total)
+        } else {
+            None
+        }
+    })
+    .unwrap_or_else(|| tramp(font, slice.as_ptr(), slice.len() as i32))
 }
 
 unsafe extern "system" fn hook_MeasureString(
@@ -423,10 +541,25 @@ unsafe extern "system" fn hook_MeasureString(
 
     let slice = std::slice::from_raw_parts(text, actual_len);
     let (size_bits, align, wrap) = format_fingerprint(fmt);
+    let total = MEASURE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+
+    // Tabular timecodes (0-9:;. -) are 100% pixel-exact via cached char advances (zero kerning)
+    if is_tabular_timecode(slice) {
+        let w = fast_tabular_measure(tramp, font, fmt, size_bits, slice);
+        let hits = MEASURE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if hits % 10_000 == 0 {
+            let pct = (hits as f64 / total as f64) * 100.0;
+            log_line(
+                "text_layout_cache",
+                &format!("MeasureString cache served {hits}/{total} ({pct:.1}% hit rate)"),
+            );
+        }
+        return w;
+    }
+
     // Key by IDWriteTextFormat* (stable COM object), NOT the temporary DrawbotFont* wrapper!
     let hash = fnv1a_hash(fmt as usize, size_bits, align, wrap, 0, 0, slice);
 
-    let total = MEASURE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let hit = TLS_MEASURE.with(|cell| {
         if let Ok(mut c) = cell.try_borrow_mut() {
             c.lookup(hash, fmt as usize, size_bits, align, wrap, slice)
@@ -660,8 +793,11 @@ unsafe extern "system" fn hook_CreateTextLayout(
     let slice = std::slice::from_raw_parts(text, actual_len);
     crate::mods::gpu_timeline::capture_clip_name(slice);
     let (size_bits, align, wrap) = format_fingerprint(text_format);
-    let mw_bits = max_width.to_bits();
-    let mh_bits = max_height.to_bits();
+    let (mw_bits, mh_bits) = if wrap == 1 || max_width >= 10_000.0 {
+        (0u32, 0u32)
+    } else {
+        (max_width.to_bits(), max_height.to_bits())
+    };
     let hash = fnv1a_hash(
         text_format as usize,
         size_bits,

@@ -21,6 +21,10 @@ type FnEndPaint = unsafe extern "system" fn(HWND, *const PAINTSTRUCT) -> BOOL;
 
 static PAINT_START_QPC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    static SCRATCH_RGN: std::cell::Cell<HRGN> = const { std::cell::Cell::new(null_mut()) };
+}
+
 unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC {
     mods::stack_profiler::record_ui_thread();
     mods::gpu_timeline::on_begin_paint();
@@ -30,13 +34,34 @@ unsafe extern "system" fn hook_BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> H
         mods::stack_profiler::CURRENT_PAINT_START_QPC.store(now, Ordering::Relaxed);
     }
     mods::stack_profiler::IN_PAINT.store(true, Ordering::Relaxed);
+
+    // Must query GetUpdateRgn BEFORE BeginPaint clears it!
+    // SIMPLEREGION (2) guarantees the update region is ONE solid rectangle with zero holes.
+    // COMPLEXREGION (3) (e.g. Alt+Tab / multi-rect partial paint) has a full-size bounding box
+    // rcPaint with unpainted holes inside — NEVER treat COMPLEXREGION as a full tile capture!
+    let is_simple_rgn = if mods::drawbot_display_list::is_enabled()
+        && !hwnd.is_null()
+        && hwnd == mods::drawbot_display_list::timeline_hwnd()
+    {
+        let rgn = SCRATCH_RGN.with(|c| {
+            let mut h = c.get();
+            if h.is_null() {
+                h = CreateRectRgn(0, 0, 0, 0);
+                c.set(h);
+            }
+            h
+        });
+        !rgn.is_null() && GetUpdateRgn(hwnd, rgn, 0) == 2 // SIMPLEREGION
+    } else {
+        false
+    };
+
     let orig: FnBeginPaint = std::mem::transmute(ORIG_BEGIN_PAINT.load(Ordering::Acquire));
     let hdc = orig(hwnd, ps);
     if !ps.is_null() {
-        let r = (*ps).rcPaint;
-        mods::drawbot_display_list::on_begin_paint(hwnd, r.right - r.left, r.bottom - r.top);
+        mods::drawbot_display_list::on_begin_paint(hwnd, (*ps).rcPaint, is_simple_rgn);
     } else {
-        mods::drawbot_display_list::on_begin_paint(hwnd, 0, 0);
+        mods::drawbot_display_list::on_begin_paint(hwnd, RECT::default(), false);
     }
     hdc
 }
@@ -76,6 +101,7 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
             mods::display_cache::invalidate_display_cache();
             mods::text_layout_cache::invalidate_text_layout_cache();
             mods::d2d_bitmap_pool::invalidate_bitmap_pool();
+            mods::drawbot_accel::invalidate_drawbot_caches();
             mods::drawbot_display_list::invalidate_pyramid();
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
@@ -93,8 +119,22 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
             }
         }
         WM_DESTROY => {
+            let tl = mods::drawbot_display_list::timeline_hwnd();
+            if !tl.is_null() && (*msg).hwnd == tl {
+                mods::smooth_timeline::on_destroy();
+                mods::drawbot_display_list::release_all_now();
+                mods::d2d_bitmap_pool::release_all_now();
+                mods::drawbot_accel::release_all_now();
+                mods::text_layout_cache::release_all_now();
+            }
+        }
+        WM_QUIT => {
+            mods::redraw_coalescer::stop_flusher();
             mods::smooth_timeline::on_destroy();
-            mods::drawbot_display_list::invalidate_pyramid();
+            mods::drawbot_display_list::release_all_now();
+            mods::d2d_bitmap_pool::release_all_now();
+            mods::drawbot_accel::release_all_now();
+            mods::text_layout_cache::release_all_now();
         }
         _ => {}
     }
@@ -197,6 +237,8 @@ pub unsafe extern "system" fn DllMain(
         DisableThreadLibraryCalls(hinst);
         let h_usize = hinst as usize;
         thread::spawn(move || bootstrap(h_usize as HMODULE));
+    } else if reason == DLL_PROCESS_DETACH {
+        mods::redraw_coalescer::stop_flusher();
     }
     1
 }
