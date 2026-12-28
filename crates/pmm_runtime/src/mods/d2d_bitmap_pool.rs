@@ -4,7 +4,7 @@ use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::{log_line, Mod, ModContext};
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -67,7 +67,7 @@ static BUCKET_REUSES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static IN_DRAW_IMAGE: Cell<bool> = const { Cell::new(false) };
-    static BUCKETED_BMPS: RefCell<HashSet<usize>> = RefCell::new(HashSet::with_capacity(512));
+    static BUCKETED_BMPS: RefCell<HashMap<usize, (f32, f32)>> = RefCell::new(HashMap::with_capacity(512));
     static TLS_POOL: RefCell<ThreadBitmapPool> = RefCell::new(ThreadBitmapPool::new());
 }
 
@@ -79,11 +79,11 @@ pub fn set_in_draw_image(v: bool) -> bool {
     })
 }
 
-pub fn is_bucketed_bitmap(bmp: *mut c_void) -> bool {
+pub fn bucketed_bitmap_logical_size(bmp: *mut c_void) -> Option<(f32, f32)> {
     if bmp.is_null() {
-        return false;
+        return None;
     }
-    BUCKETED_BMPS.with(|s| s.borrow().contains(&(bmp as usize)))
+    BUCKETED_BMPS.with(|m| m.borrow().get(&(bmp as usize)).copied())
 }
 
 pub fn invalidate_bitmap_pool() {
@@ -380,7 +380,7 @@ impl ThreadBitmapPool {
             }
         }
 
-        if candidate.is_none() && allow_bucket && w <= 4096 && h <= 1024 {
+        if candidate.is_none() && allow_bucket && (w > 64 || h > 32) && w <= 4096 && h <= 1024 {
             let bw = bucket_dim_w(w);
             let bh = bucket_dim_h(h);
             for (i, e) in self.entries.iter().enumerate() {
@@ -409,6 +409,11 @@ impl ThreadBitmapPool {
                     self.entries[idx].fmt = fmt;
                     self.entries[idx].content_hash = content_hash;
                     self.entries[idx].stamp = self.clock;
+                    if self.entries[idx].bucketed {
+                        BUCKETED_BMPS.with(|m| {
+                            m.borrow_mut().insert(bmp as usize, (w as f32, h as f32));
+                        });
+                    }
                     com_add_ref(bmp);
                     return Some((bmp, if is_bucket_reuse { 2 } else { 1 }));
                 } else {
@@ -424,7 +429,7 @@ impl ThreadBitmapPool {
             }
         }
 
-        if allow_bucket && w <= 4096 && h <= 1024 {
+        if allow_bucket && (w > 64 || h > 32) && w <= 4096 && h <= 1024 {
             let bw = bucket_dim_w(w);
             let bh = bucket_dim_h(h);
             if bw != w || bh != h {
@@ -445,8 +450,8 @@ impl ThreadBitmapPool {
                     let mut bmp: *mut c_void = null_mut();
                     if create_bmp(rt, packed, null(), 0, &props, &mut bmp) >= 0 && !bmp.is_null() {
                         if d2d_copy_from_memory_rect(bmp, w, h, pbgra_ptr, pbgra_pitch) >= 0 {
-                            BUCKETED_BMPS.with(|s| {
-                                s.borrow_mut().insert(bmp as usize);
+                            BUCKETED_BMPS.with(|m| {
+                                m.borrow_mut().insert(bmp as usize, (w as f32, h as f32));
                             });
                             self.store(rt_key, bw, bh, w, h, true, fmt, content_hash, bmp);
                             return Some((bmp, 3));

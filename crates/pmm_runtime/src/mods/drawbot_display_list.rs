@@ -16,6 +16,24 @@ const SIG_FILL_PATH: &str =
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 50 41 8B D9 49 8B C0 48 8B F2 48 8B F9 C7 44 24 20 01";
 const PROLOGUE_FILL_PATH: usize = 15;
 
+// Unique AOBs for Live 144 FPS Playhead & Playhead-Free Tile Capture (verified against PPro 2027 .text):
+// 1. TimelineView::OnCurrentTimeChanged (+0x21F79E40, 15B RIP-free prologue): fn(TimelineView*, i64 tick)
+const SIG_ON_CURRENT_TIME_CHANGED: &str =
+    "4C 8B DC 49 89 5B 10 49 89 6B 18 56 57 41 56 48 83 EC 60 48 8B FA 48 8B F1 33 DB 41 89 5B 08 48";
+const PROLOGUE_ON_CURRENT_TIME_CHANGED: usize = 15;
+
+// 2. EditLineTimeIndicator::Draw (+0x220C8610, 18B RIP-free prologue): unique tail at +0x18F
+const SIG_EDITLINE_DRAW_TAIL: &str =
+    "49 8B 06 48 8D 55 E0 49 8B CE FF 50 48 48 8D 45 40 48 89 45 C0 4C 89 65 40 E8 ?? ?? ?? ?? 90 48 8D 55 40 48 8B C8 E8 ?? ?? ?? ?? C5 F8 10 00 C5 F8 11 45 D0 4C 8D 45 D0 48 8D 55 E0 49 8B CF E8 ?? ?? ?? ??";
+const EDITLINE_DRAW_TAIL_OFF: usize = 0x18F;
+const PROLOGUE_EDITLINE_DRAW: usize = 18;
+
+// 3. TimeBarControlAppearance::DrawPlayheadThumb (+0x2364EFF0, 15B RIP-free prologue):
+//    Draws ONLY the 5-point Playhead pentagon handle — preserves 100% of Timecode Ruler numbers!
+const SIG_DRAW_PLAYHEAD_THUMB: &str =
+    "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 B9 48 81 EC D8 00 00 00 C5 F8 29 70 A8 C5 F8 29 78 98 C5 78 29 40 88 C5 78 29 88 78 FF FF FF";
+const PROLOGUE_DRAW_PLAYHEAD_THUMB: usize = 15;
+
 const MAX_PYRAMID_TILES: usize = 16;
 const TOP_BAR_H: f32 = 28.0;
 // Premiere's right vertical scrollbar + border is ~28-30px wide; bottom horizontal scrollbar + border is ~24px tall.
@@ -82,11 +100,35 @@ struct D2D1BitmapProperties1 {
 }
 
 type FnFillPath = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32);
+type FnOnCurrentTimeChanged = unsafe extern "system" fn(*mut c_void, i64);
+type FnEditLineDraw = unsafe extern "system" fn(*mut c_void, *mut c_void);
+type FnDrawPlayheadThumb = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    i32,
+    i32,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+);
 type FnDcBeginDraw = unsafe extern "system" fn(*mut c_void);
 type FnDcEndDraw = unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32;
 
 type FnQi = unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
 type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+type FnCreateSolidColorBrush = unsafe extern "system" fn(
+    *mut c_void,
+    *const [f32; 4],
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type FnFillRect = unsafe extern "system" fn(*mut c_void, *const [f32; 4], *mut c_void);
+type FnDrawEllipse =
+    unsafe extern "system" fn(*mut c_void, *const [f32; 4], *mut c_void, f32, *mut c_void);
+type FnFillEllipse = unsafe extern "system" fn(*mut c_void, *const [f32; 4], *mut c_void);
 type FnCreateBitmap1 = unsafe extern "system" fn(
     *mut c_void,
     u64, // D2D1_SIZE_U { width: u32, height: u32 } packed
@@ -117,9 +159,37 @@ type FnSwapChainPresent = unsafe extern "system" fn(*mut c_void, u32, u32) -> i3
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static TRAMP_FILL_PATH: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAMP_ON_CURRENT_TIME_CHANGED: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAMP_EDITLINE_DRAW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAMP_TIMEBAR_DRAW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static PLAYHEAD_HOOKS_READY: AtomicBool = AtomicBool::new(false);
 static ORIG_DC_BEGIN_DRAW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_DC_END_DRAW: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static HOOKED_VTBL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+// Live Playhead tracking (calibrated from EditLineTimeIndicator + OnCurrentTimeChanged)
+static PLAYHEAD_HAS_TICK: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_LIVE_TICK: AtomicI64 = AtomicI64::new(0);
+static PLAYHEAD_LAST_QPC: AtomicU64 = AtomicU64::new(0);
+static PLAYHEAD_VEL_TPS_BITS: AtomicU64 = AtomicU64::new(0);
+static PLAYHEAD_LAST_DT_BITS: AtomicU64 = AtomicU64::new(0);
+static PLAYHEAD_STREAK: AtomicU32 = AtomicU32::new(0);
+static PLAYHEAD_LOGGED_FIRST: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_LOGGED_SEED: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_LOGGED_EDITLINE_SKIP: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_LOGGED_TIMEBAR_SKIP: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_LAST_OVERLAY_X: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+static PLAYHEAD_DEFERRED_SYNC: AtomicBool = AtomicBool::new(false);
+static PLAYHEAD_TICK_COUNT: AtomicU64 = AtomicU64::new(0);
+static PLAYHEAD_DT_SUM_US: AtomicU64 = AtomicU64::new(0);
+static TIMELINE_TIMEBAR_APP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+// Exact native Playhead vertical line color verified from Premiere's FillRect: rgb(97, 146, 239)
+static PLAYHEAD_COLOR_R: AtomicU32 = AtomicU32::new(0.3804f32.to_bits());
+static PLAYHEAD_COLOR_G: AtomicU32 = AtomicU32::new(0.5725f32.to_bits());
+static PLAYHEAD_COLOR_B: AtomicU32 = AtomicU32::new(0.9373f32.to_bits());
+static PLAYHEAD_COLOR_A: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static PLAYHEAD_LINE_TOP_Y: AtomicU32 = AtomicU32::new(54.0f32.to_bits());
 
 static TIMELINE_HWND: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TIMELINE_VIEW_PTR: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -130,6 +200,27 @@ static REF_HEADER_W: AtomicU32 = AtomicU32::new(260);
 static REPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PYRAMID_GEN: AtomicU64 = AtomicU64::new(1);
 static LAST_PRECAP_QPC: AtomicU64 = AtomicU64::new(0);
+static SB_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Copy, Clone, Default)]
+pub struct SbSnap {
+    pub valid: bool,
+    pub ref_start_tick: f64,
+    pub ref_view_ticks: f64,
+    pub track_l: f32,
+    pub track_r: f32,
+    pub thumb_l: f32,
+    pub thumb_r: f32,
+    pub y_top: f32,
+    pub y_bot: f32,
+}
+
+#[derive(Copy, Clone)]
+pub enum SbDragVisual {
+    None,
+    /// Pure horizontal bar pan (`dx_px` relative to WM_LBUTTONDOWN) — used when thumb is clamped at min width
+    Pan(f32),
+}
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum RtKind {
@@ -149,6 +240,12 @@ struct ActiveRecord {
     view_w: f32,
     view_h: f32,
     draw_calls: u32,
+    sb_track_l: f32,
+    sb_track_r: f32,
+    sb_thumb_l: f32,
+    sb_thumb_r: f32,
+    sb_y_top: f32,
+    sb_y_bot: f32,
 }
 
 struct CachedTile {
@@ -170,6 +267,14 @@ struct PyramidState {
     dc: *mut c_void,
     rt_kind: RtKind,
     swapchain: *mut c_void,
+    playhead_brush: *mut c_void,
+    playhead_brush_rgba: [u32; 4],
+    playhead_cap_brush: *mut c_void,
+    sb_track_brush: *mut c_void,
+    sb_thumb_brush: *mut c_void,
+    sb_ring_brush: *mut c_void,
+    sb_hole_brush: *mut c_void,
+    sb_snap: SbSnap,
     tiles: Vec<CachedTile>,
     latest_idx: usize,
     use_counter: u64,
@@ -181,6 +286,34 @@ impl PyramidState {
             com_release(t.cmd_list);
         }
         self.latest_idx = 0;
+    }
+
+    unsafe fn release_playhead_brush(&mut self) {
+        if !self.playhead_brush.is_null() {
+            com_release(self.playhead_brush);
+            self.playhead_brush = null_mut();
+            self.playhead_brush_rgba = [0; 4];
+        }
+        if !self.playhead_cap_brush.is_null() {
+            com_release(self.playhead_cap_brush);
+            self.playhead_cap_brush = null_mut();
+        }
+        if !self.sb_track_brush.is_null() {
+            com_release(self.sb_track_brush);
+            self.sb_track_brush = null_mut();
+        }
+        if !self.sb_thumb_brush.is_null() {
+            com_release(self.sb_thumb_brush);
+            self.sb_thumb_brush = null_mut();
+        }
+        if !self.sb_ring_brush.is_null() {
+            com_release(self.sb_ring_brush);
+            self.sb_ring_brush = null_mut();
+        }
+        if !self.sb_hole_brush.is_null() {
+            com_release(self.sb_hole_brush);
+            self.sb_hole_brush = null_mut();
+        }
     }
 
     unsafe fn check_gen(&mut self) {
@@ -313,6 +446,346 @@ thread_local! {
     /// at this exact (start_tick, zoom_scale) instead of flashing the pre-captured target frame!
     static SILENT_REPLAY_POSE: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
     static SILENT_PRESENTED: RefCell<bool> = const { RefCell::new(false) };
+    static SB_DRAG_VISUAL: std::cell::Cell<SbDragVisual> = const { std::cell::Cell::new(SbDragVisual::None) };
+    static SB_DRAG_BASE: std::cell::Cell<(f32, f32, f32, f32)> = const { std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)) };
+}
+
+pub fn begin_sb_drag_visual() {
+    PYRAMID.with(|cell| {
+        if let Some(pyr) = cell.borrow().as_ref() {
+            if pyr.sb_snap.valid {
+                SB_DRAG_BASE.set((
+                    pyr.sb_snap.thumb_l,
+                    pyr.sb_snap.thumb_r,
+                    pyr.sb_snap.track_l,
+                    pyr.sb_snap.track_r,
+                ));
+            } else {
+                SB_DRAG_BASE.set((0.0, 0.0, 0.0, 0.0));
+            }
+        }
+    });
+    SB_DRAG_VISUAL.set(SbDragVisual::None);
+}
+
+pub fn update_sb_drag_pan(dx_px: f32) {
+    SB_DRAG_VISUAL.set(SbDragVisual::Pan(dx_px));
+}
+
+pub fn update_sb_drag_zoom() {
+    SB_DRAG_VISUAL.set(SbDragVisual::None);
+}
+
+pub fn clear_sb_drag_visual() {
+    SB_DRAG_VISUAL.set(SbDragVisual::None);
+    SB_DRAG_BASE.set((0.0, 0.0, 0.0, 0.0));
+}
+
+/// Captures Premiere's exact native horizontal scrollbar track & thumb geometry directly from
+/// D2D draw calls during full-client tile capture — zero hardcoded offsets, pixel-exact at any DPI/zoom!
+pub fn observe_tile_bottom_rect(sx0: f32, sy0: f32, sx1: f32, sy1: f32, col: [f32; 4]) {
+    ACTIVE_RECORD.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(rec) = guard.as_mut() else {
+            return;
+        };
+        let vh = rec.view_h;
+        let vw = rec.view_w;
+        let hw = rec.header_w;
+        let w = sx1 - sx0;
+        let h = sy1 - sy0;
+        if sy0 < vh - 34.0
+            || sy1 > vh - 3.0
+            || h < 8.0
+            || h > 18.0
+            || sx0 < hw - 6.0
+            || sx1 > vw - 16.0
+        {
+            return;
+        }
+        let max_track = (vw - hw).max(100.0);
+        // Track trough: wide dark bar spanning >= 70% of track width
+        if w >= max_track * 0.70 && col[0] < 0.20 && col[1] < 0.22 && col[2] < 0.30 {
+            if w > (rec.sb_track_r - rec.sb_track_l) {
+                rec.sb_track_l = sx0;
+                rec.sb_track_r = sx1;
+                rec.sb_y_top = sy0;
+                rec.sb_y_bot = sy1;
+            }
+            return;
+        }
+        // Thumb pill: neutral grey (r≈g≈b in 0.20..0.65)
+        let is_neutral_grey = (col[0] - col[1]).abs() < 0.06
+            && (col[1] - col[2]).abs() < 0.06
+            && col[0] >= 0.20
+            && col[0] <= 0.65;
+        if is_neutral_grey && w >= 12.0 && w < max_track * 0.995 {
+            if w > (rec.sb_thumb_r - rec.sb_thumb_l) {
+                rec.sb_thumb_l = sx0;
+                rec.sb_thumb_r = sx1;
+                if rec.sb_y_bot <= rec.sb_y_top {
+                    rec.sb_y_top = sy0;
+                    rec.sb_y_bot = sy1;
+                }
+            }
+        }
+    });
+}
+
+/// Returns the latest exact Playhead tick (`CTI`) if known.
+#[inline]
+pub fn live_playhead_tick() -> Option<i64> {
+    if PLAYHEAD_HAS_TICK.load(Ordering::Acquire) {
+        Some(PLAYHEAD_LIVE_TICK.load(Ordering::Relaxed))
+    } else {
+        None
+    }
+}
+
+/// Returns the smooth 144 FPS Playhead tick (extrapolated smoothly between 24/30/60 Hz playback ticks,
+/// clamped to at most 1.15 frame periods so it never overshoots when playback stops).
+fn live_playhead_tick_smooth() -> Option<f64> {
+    if !PLAYHEAD_HAS_TICK.load(Ordering::Acquire) {
+        return None;
+    }
+    let base_tick = PLAYHEAD_LIVE_TICK.load(Ordering::Relaxed) as f64;
+    let streak = PLAYHEAD_STREAK.load(Ordering::Relaxed);
+    if streak >= 2 {
+        let last_qpc = PLAYHEAD_LAST_QPC.load(Ordering::Relaxed);
+        let vel = f64::from_bits(PLAYHEAD_VEL_TPS_BITS.load(Ordering::Relaxed));
+        let last_dt = f64::from_bits(PLAYHEAD_LAST_DT_BITS.load(Ordering::Relaxed));
+        if last_qpc != 0 && vel.is_finite() && vel.abs() > 1e6 && last_dt > 0.004 && last_dt < 0.090
+        {
+            let mut freq: i64 = 1;
+            unsafe { QueryPerformanceFrequency(&mut freq) };
+            let elapsed_s =
+                qpc_now().saturating_sub(last_qpc) as f64 / (freq.max(1) as f64);
+            if elapsed_s > 0.0 && elapsed_s < 0.11 {
+                let clamped_dt = elapsed_s.min(last_dt * 1.15);
+                return Some((base_tick + vel * clamped_dt).max(0.0));
+            }
+        }
+    }
+    Some(base_tick)
+}
+
+#[inline]
+pub fn is_capturing_tile() -> bool {
+    ACTIVE_RECORD.with(|r| r.borrow().is_some())
+}
+
+unsafe fn seed_playhead_from_view(view_ptr: *mut c_void) {
+    if PLAYHEAD_HAS_TICK.load(Ordering::Relaxed) || view_ptr.is_null() {
+        return;
+    }
+    // TimelineView + 0x118 -> PreviewBarArea*, PreviewBarArea + 0xA8 -> i64 current_playhead_tick
+    let preview_bar = *((view_ptr as *const u8).add(0x118) as *const usize);
+    if preview_bar > 0x10000 && (preview_bar & 0x7) == 0 {
+        let tick = *((preview_bar as *const u8).add(0xA8) as *const i64);
+        if tick >= 0 && tick < (TICKS_PER_SEC as i64) * 86_400 {
+            PLAYHEAD_LIVE_TICK.store(tick, Ordering::Relaxed);
+            PLAYHEAD_HAS_TICK.store(true, Ordering::Release);
+            if !PLAYHEAD_LOGGED_SEED.swap(true, Ordering::Relaxed) {
+                log_line(
+                    "playhead",
+                    &format!(
+                        "Seeded Playhead from PreviewBarArea(+0x118/+0xA8): tick={tick} ({:.3}s)",
+                        tick as f64 / TICKS_PER_SEC
+                    ),
+                );
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn hook_OnCurrentTimeChanged(this: *mut c_void, tick: i64) {
+    let tramp: FnOnCurrentTimeChanged =
+        std::mem::transmute(TRAMP_ON_CURRENT_TIME_CHANGED.load(Ordering::Acquire));
+    if !crate::is_shutting_down() && !this.is_null() {
+        let now = qpc_now();
+        let prev_has = PLAYHEAD_HAS_TICK.load(Ordering::Relaxed);
+        let prev_tick = PLAYHEAD_LIVE_TICK.load(Ordering::Relaxed);
+        let prev_qpc = PLAYHEAD_LAST_QPC.load(Ordering::Relaxed);
+
+        if prev_has && prev_qpc != 0 && tick != prev_tick {
+            let mut freq: i64 = 1;
+            QueryPerformanceFrequency(&mut freq);
+            let dt_s = now.saturating_sub(prev_qpc) as f64 / (freq.max(1) as f64);
+            let dtick = (tick - prev_tick) as f64;
+            let inst_vel = if dt_s > 0.004 && dt_s < 0.090 {
+                dtick / dt_s
+            } else {
+                0.0
+            };
+            // Consistent playback rate (0.1x..16x realtime, same sign as previous velocity)
+            let rt = TICKS_PER_SEC;
+            if inst_vel.abs() >= rt * 0.1 && inst_vel.abs() <= rt * 16.0 {
+                let prev_vel = f64::from_bits(PLAYHEAD_VEL_TPS_BITS.load(Ordering::Relaxed));
+                let streak = if prev_vel != 0.0 && prev_vel.signum() == inst_vel.signum() {
+                    PLAYHEAD_STREAK.load(Ordering::Relaxed).saturating_add(1)
+                } else {
+                    1
+                };
+                let smooth_vel = if streak >= 2 {
+                    prev_vel * 0.6 + inst_vel * 0.4
+                } else {
+                    inst_vel
+                };
+                PLAYHEAD_VEL_TPS_BITS.store(smooth_vel.to_bits(), Ordering::Relaxed);
+                PLAYHEAD_LAST_DT_BITS.store(dt_s.to_bits(), Ordering::Relaxed);
+                PLAYHEAD_STREAK.store(streak, Ordering::Relaxed);
+            } else {
+                PLAYHEAD_STREAK.store(0, Ordering::Relaxed);
+                PLAYHEAD_VEL_TPS_BITS.store(0, Ordering::Relaxed);
+            }
+        } else if tick != prev_tick {
+            PLAYHEAD_STREAK.store(0, Ordering::Relaxed);
+            PLAYHEAD_VEL_TPS_BITS.store(0, Ordering::Relaxed);
+        }
+
+        PLAYHEAD_LIVE_TICK.store(tick, Ordering::Relaxed);
+        PLAYHEAD_LAST_QPC.store(now, Ordering::Relaxed);
+        PLAYHEAD_HAS_TICK.store(true, Ordering::Release);
+
+        if !PLAYHEAD_LOGGED_FIRST.swap(true, Ordering::Relaxed) {
+            log_line(
+                "playhead",
+                &format!(
+                    "OnCurrentTimeChanged #1: tick={tick} ({:.3}s)",
+                    tick as f64 / TICKS_PER_SEC
+                ),
+            );
+        } else if prev_qpc != 0 && tick != prev_tick {
+            let mut freq: i64 = 1;
+            QueryPerformanceFrequency(&mut freq);
+            let dt_us =
+                (now.saturating_sub(prev_qpc) as u128 * 1_000_000) / (freq.max(1) as u128);
+            if dt_us > 1000 && dt_us < 500_000 {
+                let sum = PLAYHEAD_DT_SUM_US.fetch_add(dt_us as u64, Ordering::Relaxed) + dt_us as u64;
+                let cnt = PLAYHEAD_TICK_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if cnt % 120 == 0 {
+                    let avg_ms = (sum as f64 / cnt as f64) / 1000.0;
+                    let hz = if avg_ms > 0.0 { 1000.0 / avg_ms } else { 0.0 };
+                    let gpu_on = crate::mods::smooth_timeline::current_gpu_pose().is_some();
+                    log_line(
+                        "playhead",
+                        &format!(
+                            "OnCurrentTimeChanged #{cnt}: avg_dt={avg_ms:.1} ms ({hz:.1} Hz), gpu_pose={gpu_on}"
+                        ),
+                    );
+                }
+            }
+        }
+
+        // While our 144 FPS GPU animation owns the timeline, defer Premiere's native
+        // OnCurrentTimeChanged (which updates EditLineTimeIndicator/PreviewBarArea at shifted
+        // pre-capture coordinates and calls synchronous UI_DrawNow()!). Our 144 Hz replay_gpu_frame
+        // already renders the live Playhead at the exact on-screen pose, and flush_deferred_playhead()
+        // syncs Premiere cleanly the instant the animation commits!
+        if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed)
+            && crate::mods::smooth_timeline::current_gpu_pose().is_some()
+        {
+            PLAYHEAD_DEFERRED_SYNC.store(true, Ordering::Release);
+            return;
+        }
+
+        // Back in native mode: if our GPU overlay previously painted on the live swapchain,
+        // invalidate that exact 16px strip so Premiere's narrow 1px invalidation never leaves a ghost!
+        let last_x = PLAYHEAD_LAST_OVERLAY_X.swap(-1, Ordering::AcqRel);
+        if last_x >= 0 {
+            let tl = TIMELINE_HWND.load(Ordering::Acquire);
+            if !tl.is_null() && IsWindow(tl) != 0 {
+                let strip = RECT {
+                    left: (last_x - 8).max(0),
+                    top: 28,
+                    right: last_x + 9,
+                    bottom: 4096,
+                };
+                InvalidateRect(tl, &strip, 0);
+            }
+        }
+    }
+    tramp(this, tick);
+}
+
+/// Syncs Premiere's native Playhead widgets (`EditLineTimeIndicator`, `TimeBarArea`, `PreviewBarArea`)
+/// after a GPU animation commits/cancels if playback ticks arrived while animating.
+pub unsafe fn flush_deferred_playhead(view: *mut c_void) {
+    if crate::is_shutting_down() || view.is_null() {
+        PLAYHEAD_DEFERRED_SYNC.store(false, Ordering::Release);
+        return;
+    }
+    if PLAYHEAD_DEFERRED_SYNC.swap(false, Ordering::AcqRel)
+        && PLAYHEAD_HAS_TICK.load(Ordering::Acquire)
+    {
+        let p = TRAMP_ON_CURRENT_TIME_CHANGED.load(Ordering::Acquire);
+        if !p.is_null() {
+            let tramp: FnOnCurrentTimeChanged = std::mem::transmute(p);
+            let tick = PLAYHEAD_LIVE_TICK.load(Ordering::Relaxed);
+            tramp(view, tick);
+        }
+    }
+}
+
+unsafe extern "system" fn hook_EditLineTimeIndicator_Draw(
+    this: *mut c_void,
+    drawbot: *mut c_void,
+) {
+    let tramp: FnEditLineDraw = std::mem::transmute(TRAMP_EDITLINE_DRAW.load(Ordering::Acquire));
+    if crate::is_shutting_down() {
+        tramp(this, drawbot);
+        return;
+    }
+    // Never bake the vertical Playhead line into static GPU pyramid tiles, and never let Premiere
+    // paint a stale wrong-X Playhead line while our 144 FPS GPU animation owns the viewport!
+    if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed)
+        && (is_capturing_tile() || crate::mods::smooth_timeline::current_gpu_pose().is_some())
+    {
+        if !PLAYHEAD_LOGGED_EDITLINE_SKIP.swap(true, Ordering::Relaxed) {
+            log_line("playhead", "EditLineTimeIndicator::Draw skipped during tile capture!");
+        }
+        return;
+    }
+    tramp(this, drawbot);
+}
+
+unsafe extern "system" fn hook_DrawPlayheadThumb(
+    this: *mut c_void,
+    ctx: *mut c_void,
+    x: i32,
+    y: i32,
+    a5: usize,
+    a6: usize,
+    a7: usize,
+    a8: usize,
+    a9: usize,
+    a10: usize,
+) {
+    let tramp: FnDrawPlayheadThumb =
+        std::mem::transmute(TRAMP_TIMEBAR_DRAW.load(Ordering::Acquire));
+    if crate::is_shutting_down() || this.is_null() {
+        tramp(this, ctx, x, y, a5, a6, a7, a8, a9, a10);
+        return;
+    }
+    // Skip ONLY the 5-point Playhead pentagon handle during GPU tile capture or while our
+    // 144 FPS GPU animation owns this Timeline TimeBar — preserves 100% of Timecode Ruler numbers
+    // (00:09:00:00, 00:09:05:00...) and leaves Source/Program Monitor scrubbers untouched!
+    let capturing = is_capturing_tile();
+    if capturing {
+        TIMELINE_TIMEBAR_APP.store(this, Ordering::Release);
+    }
+    let is_tl_animating = crate::mods::smooth_timeline::current_gpu_pose().is_some()
+        && TIMELINE_TIMEBAR_APP.load(Ordering::Acquire) == this;
+    if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) && (capturing || is_tl_animating) {
+        if capturing && !PLAYHEAD_LOGGED_TIMEBAR_SKIP.swap(true, Ordering::Relaxed) {
+            log_line(
+                "playhead",
+                "DrawPlayheadThumb skipped during tile capture (Timecode Ruler numbers preserved)!",
+            );
+        }
+        return;
+    }
+    tramp(this, ctx, x, y, a5, a6, a7, a8, a9, a10);
 }
 
 #[inline]
@@ -358,6 +831,9 @@ pub unsafe fn release_all_now() {
     TIMELINE_VIEW_PTR.store(null_mut(), Ordering::Release);
     TIMELINE_HWND.store(null_mut(), Ordering::Release);
     TIMELINE_DC.store(null_mut(), Ordering::Release);
+    TIMELINE_TIMEBAR_APP.store(null_mut(), Ordering::Release);
+    PLAYHEAD_DEFERRED_SYNC.store(false, Ordering::Release);
+    clear_sb_drag_visual();
     let _ = SILENT_REPLAY_POSE.try_with(|p| {
         if let Ok(mut g) = p.try_borrow_mut() {
             *g = None;
@@ -375,6 +851,7 @@ pub unsafe fn release_all_now() {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(mut pyr) = opt.take() {
                 pyr.clear_tiles();
+                pyr.release_playhead_brush();
                 com_release(pyr.swapchain);
                 pyr.swapchain = null_mut();
             }
@@ -637,6 +1114,7 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
     // Read LIVE ground-truth (start_tick, zoom_scale, header_w) directly from Premiere's TimelineView
     // at BeginDraw time so silent pre-captures, scrollbar drags, and clamped bounds NEVER desync tile coords!
     let view_ptr = TIMELINE_VIEW_PTR.load(Ordering::Acquire);
+    seed_playhead_from_view(view_ptr);
     let (live_start, sc, live_hw) = if !view_ptr.is_null() {
         let s = *((view_ptr as *const u8).add(0x1C8) as *const i64);
         let z = *((view_ptr as *const u8).add(0x1D0) as *const f64);
@@ -732,6 +1210,12 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
                     view_w: vw,
                     view_h: vh,
                     draw_calls: 0,
+                    sb_track_l: 0.0,
+                    sb_track_r: 0.0,
+                    sb_thumb_l: 0.0,
+                    sb_thumb_r: 0.0,
+                    sb_y_top: 0.0,
+                    sb_y_bot: 0.0,
                 });
             });
         } else {
@@ -792,6 +1276,16 @@ unsafe fn draw_pyramid_layers(
     let bot_off = [hw, track_b];
     push_clip(dc11, &bot_sb, 1);
     draw_img(dc11, latest_cl, &bot_off, &bot_sb, 1, 0);
+    // Live 144 FPS horizontal Zoom/ScrollBar thumb (O━━━━━━━O) anchored to Premiere's exact captured snapshot
+    if pyr.sb_snap.valid {
+        draw_live_hscrollbar(
+            dc11,
+            pyr,
+            start_tick,
+            zoom_scale,
+            (track_r - hw).max(64.0) as f64,
+        );
+    }
     pop_clip(dc11);
 
     // Pass 4: Fast Non-Overlapping GPU Texture Tile Compositor (AT MOST 3 blits = ~0.15 ms constant time!)
@@ -913,6 +1407,207 @@ unsafe fn draw_pyramid_layers(
     }
 
     pop_clip(dc11);
+
+    // Pass 5: Crisp Live 144 FPS Playhead Overlay (exact theme color, zero ghosting, zero flicker!)
+    if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) {
+        draw_live_playhead(dc11, pyr, hw, track_r, track_b, start_tick, zoom_scale, true);
+    }
+}
+
+/// Draws the live Playhead handle + vertical line on top of `dc11` (assumes BeginDraw is active).
+/// `extrapolate`: true during 144 FPS GPU animation replay, false on static/commit full-client paint
+/// so static commits land on Premiere's exact un-extrapolated Playhead tick.
+unsafe fn draw_live_playhead(
+    dc11: *mut c_void,
+    pyr: &mut PyramidState,
+    hw: f32,
+    track_r: f32,
+    track_b: f32,
+    start_tick: f64,
+    zoom_scale: f64,
+    extrapolate: bool,
+) {
+    let live_tick = if extrapolate {
+        match live_playhead_tick_smooth() {
+            Some(t) => t,
+            None => return,
+        }
+    } else {
+        match live_playhead_tick() {
+            Some(t) => t as f64,
+            None => return,
+        }
+    };
+    let ticks_per_px = zoom_scale * TICKS_PER_SEC;
+    if !(ticks_per_px > 0.0 && ticks_per_px.is_finite()) {
+        return;
+    }
+    let px = hw + ((live_tick - start_tick) / ticks_per_px) as f32;
+    if px < hw - 8.0 || px > track_r + 8.0 {
+        return;
+    }
+
+    let rgba_bits = [
+        PLAYHEAD_COLOR_R.load(Ordering::Relaxed),
+        PLAYHEAD_COLOR_G.load(Ordering::Relaxed),
+        PLAYHEAD_COLOR_B.load(Ordering::Relaxed),
+        PLAYHEAD_COLOR_A.load(Ordering::Relaxed),
+    ];
+    let vtbl = *(dc11 as *const *const *const c_void);
+    let create_brush: FnCreateSolidColorBrush = std::mem::transmute(*vtbl.add(8));
+    if pyr.playhead_brush.is_null() || pyr.playhead_brush_rgba != rgba_bits {
+        pyr.release_playhead_brush();
+        let col = [
+            f32::from_bits(rgba_bits[0]),
+            f32::from_bits(rgba_bits[1]),
+            f32::from_bits(rgba_bits[2]),
+            f32::from_bits(rgba_bits[3]),
+        ];
+        let mut b: *mut c_void = null_mut();
+        if create_brush(dc11, &col, null(), &mut b) >= 0 && !b.is_null() {
+            pyr.playhead_brush = b;
+            pyr.playhead_brush_rgba = rgba_bits;
+        } else {
+            return;
+        }
+    }
+    if pyr.playhead_cap_brush.is_null() {
+        // Native Premiere CTI pentagon blue: rgb(34, 136, 241)
+        let cap_col = [0.133f32, 0.533, 0.945, 1.0];
+        let mut cb: *mut c_void = null_mut();
+        if create_brush(dc11, &cap_col, null(), &mut cb) >= 0 && !cb.is_null() {
+            pyr.playhead_cap_brush = cb;
+        }
+    }
+    let cap_brush = if !pyr.playhead_cap_brush.is_null() {
+        pyr.playhead_cap_brush
+    } else {
+        pyr.playhead_brush
+    };
+
+    let set_xform: FnSetTransform = std::mem::transmute(*vtbl.add(30));
+    let push_clip: FnPushClip = std::mem::transmute(*vtbl.add(45));
+    let pop_clip: FnPopClip = std::mem::transmute(*vtbl.add(46));
+    let fill_rect: FnFillRect = std::mem::transmute(*vtbl.add(17));
+
+    let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    set_xform(dc11, &identity);
+
+    let clip_rc = [hw, TOP_BAR_H, track_r, track_b];
+    push_clip(dc11, &clip_rc, 1);
+
+    let line_top = f32::from_bits(PLAYHEAD_LINE_TOP_Y.load(Ordering::Relaxed))
+        .clamp(TOP_BAR_H + 14.0, track_b - 8.0);
+    // Match Premiere's +1px truncation alignment (PreviewBarArea::GetPlayheadRect: lea eax, [rbx+1])
+    let x_l = px.floor() + 1.0;
+    PLAYHEAD_LAST_OVERLAY_X.store(x_l as i32, Ordering::Release);
+
+    // 1. Crisp 1 px vertical Playhead line down the entire track area (exact steel-blue theme line)
+    let line_rc = [x_l, line_top, x_l + 1.0, track_b];
+    fill_rect(dc11, &line_rc, pyr.playhead_brush);
+
+    // 2. Native-proportioned 9x12 px Playhead pentagon handle inside the Timecode Ruler
+    let h_bot = line_top - 1.0;
+    let r0 = [x_l - 4.0, (h_bot - 12.0).max(TOP_BAR_H), x_l + 5.0, h_bot - 5.0]; // 9x7
+    let r1 = [x_l - 3.0, h_bot - 5.0, x_l + 4.0, h_bot - 4.0]; // 7x1
+    let r2 = [x_l - 2.0, h_bot - 4.0, x_l + 3.0, h_bot - 2.0]; // 5x2
+    let r3 = [x_l - 1.0, h_bot - 2.0, x_l + 2.0, h_bot - 1.0]; // 3x1
+    let r4 = [x_l, h_bot - 1.0, x_l + 1.0, h_bot]; // 1x1 tip
+    fill_rect(dc11, &r0, cap_brush);
+    fill_rect(dc11, &r1, cap_brush);
+    fill_rect(dc11, &r2, cap_brush);
+    fill_rect(dc11, &r3, cap_brush);
+    fill_rect(dc11, &r4, cap_brush);
+
+    pop_clip(dc11);
+}
+
+/// Renders Premiere's live 144 FPS horizontal Zoom/ScrollBar thumb (`O━━━━━━━O`) inside the
+/// already-clipped `bot_sb` region, anchored to Premiere's exact native thumb snapshot.
+unsafe fn draw_live_hscrollbar(
+    dc11: *mut c_void,
+    pyr: &mut PyramidState,
+    start_tick: f64,
+    zoom_scale: f64,
+    track_w: f64,
+) {
+    let snap = pyr.sb_snap;
+    let sb_l = snap.track_l;
+    let sb_r = snap.track_r;
+    if !snap.valid || sb_r - sb_l < 60.0 || snap.y_bot <= snap.y_top {
+        return;
+    }
+
+    let orig_w = snap.thumb_r - snap.thumb_l;
+    let (thumb_l, thumb_r) = match SB_DRAG_VISUAL.get() {
+        SbDragVisual::Pan(dx) if orig_w < 30.0 => {
+            let (bl, br, tl, tr) = SB_DRAG_BASE.get();
+            if br <= bl || tr <= tl {
+                return;
+            }
+            let bw = (br - bl).max(24.0);
+            let nl = (bl + dx).clamp(tl, tr - bw);
+            (nl, nl + bw)
+        }
+        _ => {
+            // Exact camera-derived thumb from Premiere's captured native snapshot:
+            // Works symmetrically for O-handle zooms, Alt+Wheel, 3/4 kzoom, and bar pans with zero flipping!
+            if orig_w < 30.0 || snap.ref_view_ticks <= 0.0 {
+                return;
+            }
+            let tps_px = snap.ref_view_ticks / (orig_w as f64);
+            let cur_view_ticks = track_w * zoom_scale * TICKS_PER_SEC;
+            let d_l = ((start_tick - snap.ref_start_tick) / tps_px) as f32;
+            let new_w = ((cur_view_ticks / tps_px) as f32).clamp(24.0, sb_r - sb_l);
+            let nl = (snap.thumb_l + d_l).clamp(sb_l, sb_r - 24.0);
+            let nr = (nl + new_w).clamp(nl + 24.0, sb_r);
+            (nl, nr)
+        }
+    };
+
+    let vtbl = *(dc11 as *const *const *const c_void);
+    let create_brush: FnCreateSolidColorBrush = std::mem::transmute(*vtbl.add(8));
+    let ensure_brush = |slot: &mut *mut c_void, rgba: [f32; 4]| -> bool {
+        if slot.is_null() {
+            let mut b: *mut c_void = null_mut();
+            if create_brush(dc11, &rgba, null(), &mut b) >= 0 && !b.is_null() {
+                *slot = b;
+            }
+        }
+        !slot.is_null()
+    };
+    if !ensure_brush(&mut pyr.sb_track_brush, [0.094, 0.110, 0.173, 1.0])
+        || !ensure_brush(&mut pyr.sb_thumb_brush, [0.294, 0.294, 0.294, 1.0])
+        || !ensure_brush(&mut pyr.sb_ring_brush, [0.690, 0.690, 0.690, 1.0])
+        || !ensure_brush(&mut pyr.sb_hole_brush, [0.047, 0.055, 0.086, 1.0])
+    {
+        return;
+    }
+
+    let fill_rect: FnFillRect = std::mem::transmute(*vtbl.add(17));
+    let draw_ellipse: FnDrawEllipse = std::mem::transmute(*vtbl.add(20));
+    let fill_ellipse: FnFillEllipse = std::mem::transmute(*vtbl.add(21));
+
+    let y_top = snap.y_top;
+    let y_bot = snap.y_bot;
+    let cy = (y_top + y_bot) * 0.5;
+    let rad = ((y_bot - y_top) * 0.5 - 1.0).clamp(4.5, 6.5);
+
+    // 1. Track trough
+    let track_rc = [sb_l, y_top, sb_r, y_bot];
+    fill_rect(dc11, &track_rc, pyr.sb_track_brush);
+
+    // 2. Thumb bar between circular handles
+    let bar_rc = [thumb_l + rad, y_top, (thumb_r - rad).max(thumb_l + rad), y_bot];
+    fill_rect(dc11, &bar_rc, pyr.sb_thumb_brush);
+
+    // 3. Left & right circular zoom handles (O)
+    let left_ell = [thumb_l + rad, cy, rad, rad];
+    let right_ell = [thumb_r - rad, cy, rad, rad];
+    fill_ellipse(dc11, &left_ell, pyr.sb_hole_brush);
+    draw_ellipse(dc11, &left_ell, pyr.sb_ring_brush, 1.6, null_mut());
+    fill_ellipse(dc11, &right_ell, pyr.sb_hole_brush);
+    draw_ellipse(dc11, &right_ell, pyr.sb_ring_brush, 1.6, null_mut());
 }
 
 unsafe extern "system" fn hook_DcEndDraw(
@@ -938,6 +1633,41 @@ unsafe extern "system" fn hook_DcEndDraw(
     });
 
     let Some(rec) = rec else {
+        // Partial or direct UI_DrawNow() repaint on TIMELINE_DC while smooth_timeline is animating
+        // at 144 FPS: re-composite our GPU pyramid + LIVE Playhead at the exact on-screen pose
+        // before EndDraw so Premiere never flashes stale shifted content or a wrong-X Playhead!
+        if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) {
+            let tl_hwnd = TIMELINE_HWND.load(Ordering::Acquire);
+            let tl_dc = TIMELINE_DC.load(Ordering::Acquire);
+            if !tl_hwnd.is_null() && dc == tl_dc {
+                if let Some((vis_start, vis_scale)) =
+                    crate::mods::smooth_timeline::current_gpu_pose()
+                {
+                    let mut rc = RECT::default();
+                    if GetClientRect(tl_hwnd, &mut rc) != 0 {
+                        let vw = (rc.right - rc.left) as f32;
+                        let vh = (rc.bottom - rc.top) as f32;
+                        if vw >= 120.0 && vh >= 80.0 {
+                            let dc11 = com_qi(dc, &IID_ID2D1_DEVICE_CONTEXT);
+                            if !dc11.is_null() {
+                                IN_REPLAY.with(|r| *r.borrow_mut() = true);
+                                PYRAMID.with(|cell| {
+                                    if let Some(pyr) = cell.borrow_mut().as_mut() {
+                                        if !pyr.tiles.is_empty() {
+                                            draw_pyramid_layers(
+                                                dc11, pyr, vw, vh, vis_start, vis_scale,
+                                            );
+                                        }
+                                    }
+                                });
+                                IN_REPLAY.with(|r| *r.borrow_mut() = false);
+                                com_release(dc11);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return orig_end(dc, tag1, tag2);
     };
 
@@ -1010,10 +1740,21 @@ unsafe extern "system" fn hook_DcEndDraw(
                     dc,
                     rt_kind,
                     swapchain,
+                    playhead_brush: null_mut(),
+                    playhead_brush_rgba: [0; 4],
+                    playhead_cap_brush: null_mut(),
+                    sb_track_brush: null_mut(),
+                    sb_thumb_brush: null_mut(),
+                    sb_ring_brush: null_mut(),
+                    sb_hole_brush: null_mut(),
+                    sb_snap: SbSnap::default(),
                     tiles: Vec::with_capacity(MAX_PYRAMID_TILES),
                     latest_idx: 0,
                     use_counter: 1,
                 });
+                if pyr.dc != dc {
+                    pyr.release_playhead_brush();
+                }
                 pyr.hwnd = hwnd;
                 pyr.dc = dc;
                 pyr.rt_kind = rt_kind;
@@ -1025,6 +1766,43 @@ unsafe extern "system" fn hook_DcEndDraw(
                     swapchain = null_mut();
                 }
                 pyr.use_counter = pyr.use_counter.wrapping_add(1);
+                let is_silent = SILENT_REPLAY_POSE.with(|p| p.borrow().is_some());
+                if !is_silent
+                    && rec.sb_thumb_r > rec.sb_thumb_l + 8.0
+                    && rec.sb_y_bot > rec.sb_y_top + 4.0
+                {
+                    let tl = if rec.sb_track_r > rec.sb_track_l + 60.0 {
+                        rec.sb_track_l
+                    } else {
+                        hw + 2.0
+                    };
+                    let tr = if rec.sb_track_r > rec.sb_track_l + 60.0 {
+                        rec.sb_track_r
+                    } else {
+                        track_r - 2.0
+                    };
+                    let view_ticks = ((track_r - hw) as f64) * rec.ref_zoom_scale * TICKS_PER_SEC;
+                    pyr.sb_snap = SbSnap {
+                        valid: true,
+                        ref_start_tick: rec.ref_start_tick,
+                        ref_view_ticks: view_ticks,
+                        track_l: tl,
+                        track_r: tr,
+                        thumb_l: rec.sb_thumb_l,
+                        thumb_r: rec.sb_thumb_r,
+                        y_top: rec.sb_y_top,
+                        y_bot: rec.sb_y_bot,
+                    };
+                    if !SB_DIAG_LOGGED.swap(true, Ordering::Relaxed) {
+                        log_line(
+                            "sb_diag",
+                            &format!(
+                                "Captured native hscrollbar: track=({tl:.1}..{tr:.1}) thumb=({:.1}..{:.1}) y=({:.1}..{:.1})",
+                                rec.sb_thumb_l, rec.sb_thumb_r, rec.sb_y_top, rec.sb_y_bot
+                            ),
+                        );
+                    }
+                }
                 let tile = CachedTile {
                     cmd_list: rec.cmd_list,
                     start_tick: rec.ref_start_tick,
@@ -1075,6 +1853,26 @@ unsafe extern "system" fn hook_DcEndDraw(
             set_xform(dc11, &identity);
             if hr_close >= 0 {
                 draw_img(dc11, rec.cmd_list, null(), null(), 1, 0);
+                // Because the tile was captured Playhead-free, draw the crisp live Playhead on top!
+                if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) {
+                    let hw = rec.header_w.clamp(80.0, rec.view_w * 0.5);
+                    let track_r = (rec.view_w - RIGHT_SB_W).max(hw + 32.0);
+                    let track_b = (rec.view_h - BOT_SB_H).max(TOP_BAR_H + 32.0);
+                    PYRAMID.with(|cell| {
+                        if let Some(pyr) = cell.borrow_mut().as_mut() {
+                            draw_live_playhead(
+                                dc11,
+                                pyr,
+                                hw,
+                                track_r,
+                                track_b,
+                                rec.ref_start_tick,
+                                rec.ref_zoom_scale,
+                                false,
+                            );
+                        }
+                    });
+                }
             }
         }
         hr_final = orig_end(dc, tag1, tag2);
@@ -1216,8 +2014,46 @@ impl Mod for DrawbotDisplayListMod {
                 ) {
                     let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
                     ENABLED.store(true, Ordering::Release);
+
+                    // Install Live 144 FPS Playhead hooks (all 3 must match to enable Playhead-free tiles)
+                    let mut ph_info = String::new();
+                    let h1 = scan_region(text_base, text_len, SIG_ON_CURRENT_TIME_CHANGED).map(|a| {
+                        install_inline_detour(
+                            a,
+                            PROLOGUE_ON_CURRENT_TIME_CHANGED,
+                            hook_OnCurrentTimeChanged as *const c_void,
+                            page.add(128),
+                            &TRAMP_ON_CURRENT_TIME_CHANGED,
+                        )
+                    }).unwrap_or(false);
+                    let h2 = scan_region(text_base, text_len, SIG_EDITLINE_DRAW_TAIL).map(|tail| {
+                        let fn_addr = tail.sub(EDITLINE_DRAW_TAIL_OFF);
+                        install_inline_detour(
+                            fn_addr,
+                            PROLOGUE_EDITLINE_DRAW,
+                            hook_EditLineTimeIndicator_Draw as *const c_void,
+                            page.add(256),
+                            &TRAMP_EDITLINE_DRAW,
+                        )
+                    }).unwrap_or(false);
+                    let h3 = scan_region(text_base, text_len, SIG_DRAW_PLAYHEAD_THUMB)
+                        .map(|fn_addr| {
+                            install_inline_detour(
+                                fn_addr,
+                                PROLOGUE_DRAW_PLAYHEAD_THUMB,
+                                hook_DrawPlayheadThumb as *const c_void,
+                                page.add(384),
+                                &TRAMP_TIMEBAR_DRAW,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if h1 && h2 && h3 {
+                        PLAYHEAD_HOOKS_READY.store(true, Ordering::Release);
+                        ph_info = " + Live 144 FPS Playhead Overlay (Playhead-Free Tiles)".to_string();
+                    }
+
                     return Ok(format!(
-                        "FillPath(+0x{rva:X}) -> 16-Tile ID2D1CommandList Pyramid + Zero-Flash Pre-Capture"
+                        "FillPath(+0x{rva:X}) -> 16-Tile ID2D1CommandList Pyramid + Zero-Flash Pre-Capture{ph_info}"
                     ));
                 }
             }

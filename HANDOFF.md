@@ -1,8 +1,8 @@
 # Handoff — PremiereModManager (PMM)
 
-**Última atualização:** 2026-12-27  
-**Branch ativa & vencedora:** `exp/drawbot-display-list` (commit limpo `afceb3d`)  
-**Status do build:** `target\release\pmm.exe` + `target\release\pmm_runtime.dll` + `target\release\pmm_config.ini` recompilados limpos direto de `afceb3d`.
+**Última atualização:** 2026-12-28  
+**Branch ativa & vencedora:** `exp/drawbot-display-list`  
+**Status do build:** `target\release\pmm.exe` + `target\release\pmm_runtime.dll` + `target\release\pmm_config.ini` compilados limpos (`2/2` testes unitários passando, 0 warnings).
 
 ---
 
@@ -29,14 +29,21 @@
 
 ## 2. Mapa das 4 Branches no Git
 
-1. **`exp/drawbot-display-list` *(ATIVA — VENCEDORA ESCOLHIDA PELO USUÁRIO, commit `afceb3d`)***
-   - **Arquitetura:** Pirâmide de até 16 tiles GPU `ID2D1Bitmap1` (`D2D1_BITMAP_OPTIONS_TARGET`) capturados diretamente do `ID2D1HwndRenderTarget` do Premiere + pré-captura silenciosa *look-ahead* sem flash (`SILENT_REPLAY_POSE`) + compositor não-sobreposto de no máximo 3 blits (`0,38–0,55 ms/frame`!) + aceleração segura de Drawbot (`drawbot_accel.rs`) + pool de VRAM bucketed `64×16` (`98,9–99,2%` de alocações evitadas).
-   - **Resultado medido (PID `41588`, commit `afceb3d`):**
-     - **840+ frames de replay GPU** a **`0,38–0,55 ms/frame`** (`hr = 0x00000000`, zero erros).
-     - `d2d_bitmap_pool`: **`98,9–99,2%`** GPU allocs evitadas (`13.500 / 13.606`).
-     - `GeomCache`: **`78,0%`** hits; `BrushCache`: **`55%`** hits.
-     - **Veredito do usuário em `afceb3d`:** *"não tô vendo quase glitch nenhum, no máximo alguns poucos saltos e talz, mas no geral, isso tá BOM???"* — foi a **única** branch que realmente entregou fluidez de 120–144 FPS preservando o visual nativo completo.
-   - **Módulos ativos em `pmm_config.ini`:** `redraw_coalescer`, `display_cache`, `text_layout_cache`, `d2d_bitmap_pool`, `drawbot_accel` *(versão 100% segura sem tocar em `ClipDraw`/`UpdateWaveform`)*, `drawbot_display_list`, `smooth_timeline` (`gpu_timeline = false`, `stack_profiler = false`).
+1. **`exp/drawbot-display-list` *(ATIVA — VENCEDORA ESCOLHIDA PELO USUÁRIO, commit estável `e41a20f` + WIP local)***
+   - **Conquistas validadas em 27–28/12/2026:**
+     - `4ca55ec`: **Crash Reporter ao fechar 100% ELIMINADO!** Causa raiz diagnosticada via VEH + PDB/disassembly: `hook_MeasureString` dereferenciava `*(font + 0x58) == 0x7` (`READ @ 0x7`) no shutdown; `WM_DESTROY`/`WM_QUIT` nunca chegavam a `DispatchMessageW`. Corrigido com hooks IAT em `DestroyWindow` + `PostQuitMessage` + guard `SHUTTING_DOWN` (`PostQuitMessage(0) — full synchronous teardown on UI thread`, zero crash!).
+     - `79cf406`: **Hand Tool (`H`) a 144 FPS (`0,22–0,35 ms/frame`, 3.720+ frames sem erro)** + easing zero-salto (`idle_timeout` `145 ms → 450 ms`, commit em `cur`) + `H`/`V`/`Z` preservando a pirâmide + throttle `6 ms` (~165 Hz).
+     - `7b1b1e8`: `MeasureString` cache restaurado via validação da vtable dentro de `[DWrite.dll base .. base + SizeOfImage)` (bloqueia `0x7`, restaura hits sem voltar o crash).
+     - `e41a20f`: **Otimizações do motor nativo (`WM_PAINT`):**
+       - `OSSolidBrush` color-keyed cache (`+0x1945DC00`, AOB única no body `+0x1945DC40`, `rgba` em `os_brush+0x08`, `ID2D1RenderTarget::CreateSolidColorBrush` vtable `[8]` direto pulando mutex/map global do Premiere): **`BrushCache` saltou de `50% → 99,9%` (`100.000 / 100.073`)!**
+       - User-mode `GDI32!RectInRegion` cache (via `GetRegionData` em stack + invalidação em `CombineRgn`/`OffsetRgn`/`DeleteObject`/`EndPaint`): **`99,0%` hits (`200.000 / 201.970` syscalls `NtGdiRectInRegion` evitados!)**.
+       - `d2d_bitmap_pool`: **`99,3–99,5%`** allocs GPU evitadas (`20.500 / 20.650`); `WM_PAINT`: `avg=4,01 ms`, `p50=0,80 ms`, `p95=27,05 ms` (caiu de `46 ms`).
+     - `1211468`: **Hand Tool (`H`) com inércia suave (`flick & glide`) + Zoom pelo Teclado (`3`/`4`/`=`/`-`/`\`) a 144 FPS** com `focus_tick` + `center_px` auto-calibrado, zero saltos em reversões (`current_visual_pose()`), clamping de limites e proteção de régua/auto-scroll.
+     - **Playhead ao vivo a 144 FPS + Scrollbar Horizontal / Bolinhas `O` a 144 FPS + Correções Visuais D2D (validado pelo usuário):**
+       - Hooks AOB em `TimelineView::OnCurrentTimeChanged (+0x21F79E40)`, `EditLineTimeIndicator::Draw (+0x220C8610)` e `TimeBarControlAppearance::DrawPlayheadThumb (+0x2364EFF0)` + guarda em `ID2D1RenderTarget::FillRectangle`/`DrawLine` durante `is_capturing_tile()` bloqueando o 2º `FillRect` azul `1×911 px` (`rgb(97,146,239)`) para tiles 100% livres de Playhead, preservando 100% dos números e tracinhos da régua.
+       - Corrigido bug de `DUMMY_RECT_GEOM` em render targets offscreen (restaurou 100% dos tracinhos `| ' ' ' ' |` da régua), `hook_RtDrawBitmap` usando tamanho lógico `(logical_w, logical_h)` em até 8 vtables de `ID2D1RenderTarget` (sem bucketing de ícones `≤ 64×32`), e removido override `ALIASED` no `PushAxisAlignedClip`.
+       - **Barra de scroll/zoom horizontal (`O━━━━━━━O`) a 144 FPS (`0,37–0,74 ms/frame`)**: captura exata do retângulo nativo (`track=254..3201`, `thumb=1273..1572`, `y=971..984`) direto do D2D, arrasto de barra + bolinhas `O` simétricas sem tremor nem pulos, restauração silenciosa após pré-captura e soltura 1:1.
+   - **Módulos ativos em `pmm_config.ini`:** `redraw_coalescer`, `display_cache`, `text_layout_cache`, `d2d_bitmap_pool`, `drawbot_accel`, `drawbot_display_list`, `smooth_timeline` (`gpu_timeline = false`, `stack_profiler = false`).
 
 2. **`main`** (`214816b`)
    - Baseline PMM v0.1 + `gpu_timeline.rs` (janela filha D3D11 Always-On renderizando 868 clipes em `0,07 ms/frame`, zero clipes sumindo). Super fluida, mas UI reconstruída do zero com cara de protótipo (sem waveforms reais nem todos os detalhes nativos).
@@ -88,9 +95,17 @@
   - Métodos: `DrawImage (+0x1945F700, 20B)`, `DrawString (+0x1945FA50)`, `FillPath (+0x1945FC30, 15B)`, `Brush_GetOrCreate (+0x19460390, 15B)`, `BuildPathGeometry (+0x194612A0, 15B)`, `StrokePath (+0x19466910, 16B)`, `PaintRect (+0x194667D0, 15B)`.
 - **Vtable `ID2D1RenderTarget` / `ID2D1DeviceContext` (verificada contra `d2d1.h`/`d2d1_1.h` + disassembly):**
   - `[4] CreateBitmap`, `[8] CreateSolidColorBrush`, `[15] DrawLine`, `[16] DrawRectangle`, `[17] FillRectangle`, `[19] FillRoundedRectangle`, `[20] DrawEllipse`, `[21] FillEllipse`, `[22] DrawGeometry`, `[23] FillGeometry`, `[26] DrawBitmap`, `[28] DrawTextLayout (+0xE0, origin packed u64)`, `[30] SetTransform`, `[45] PushAxisAlignedClip`, `[46] PopAxisAlignedClip`, `[47] Clear`, `[48] BeginDraw`, `[49] EndDraw`, `[52] GetDpi`, `[57] CreateBitmap1`, `[67] CreateCommandList`, `[74] SetTarget`, `[75] GetTarget`, `[83] DrawImage`.
-- **Handlers da Timeline:**
-  - `TimelineView::OnMouseWheel`: `+0x21F72EF0` (1547B) — chama `SetZoomAroundPoint (+0x21F6F570)`, `VerticalScroll (+0x2209A990, prólogo 14B RIP-free, AOB única de 32B: 40 57 41 57 48 83 EC 38 48 8B F9 44 8B FA 48 8B 89 80 00 00 00 48 85 C9 0F 84 CC 00 00 00 E8 ED)` e `SetViewRange (+0x21F81100)`.
-  - `ClipDraw::Draw`: `+0x2203B940` (`+0x08..+0x14` `xywh: f32`, `+0x31` `selected: u8`, `+0x29C..+0x2A8` `rgba: f32`).
+- **Handlers & Structs Adicionais Verificados (27–28/12):**
+  - `OSSolidBrush::CreateD2DBrush`: `+0x1945DC00` (body AOB única de 33B em `+0x1945DC40` = `fn_start + 0x40`, 0% RIP-relative). Cor RGBA `D2D1_COLOR_F` fica em `os_brush + 0x08..+0x18`.
+  - `TrackSectionScrollModel::VerticalScroll` (`+0x2209A990`, prólogo 14B RIP-free, retorna `u8` bool se moveu!):
+    - Usuário rola tracks verticalmente com **`Ctrl + Wheel`**, passando `delta = ±17` px por notch!
+    - Offsets verificados no disassembly de `+0x2209A990`:
+      - `this + 0xF0` (`i32`): `viewport_height` (altura visível da seção Vídeo ou Áudio)
+      - `this + 0x104` (`i32`): `cur_scroll_pos` (posição atual em pixels)
+      - `this + 0x108` (`i32`): `content_height` (altura total das tracks; `max_scroll = (content_height - viewport_height).max(0)`)
+      - `this + 0x70..+0x78`: GUID de tipo (Vídeo rola bottom-up, Áudio rola top-down).
+  - `TimelineView::SetZoomAroundPoint` (`+0x21F6F570`): `r8` aponta para `{ x: i32 }`; internamente chama `SetViewRange (+0x21F81100)`.
+  - `OSSurfaceInterface::IsRectVisible` (`+0x19462D20`): chama `GDI32!RectInRegion` (agora cacheado 99,0% em user-mode).
 
 ---
 
@@ -106,19 +121,13 @@
 
 ## 6. Próximos Passos Recomendados (UM passo pequeno e validado por vez!)
 
-O usuário deixou claro que **quer acelerar a timeline inteira (não só a área do wheel)** — mas **sem regredir a estabilidade do `afceb3d`**. Ordem segura:
+**Objetivo claro do usuário:** levar **aquela mesma sensação de animação smooth elegante a 144 FPS** (igual ao `Alt+Scroll` e `Shift+Scroll`) para **todas as interações da timeline** — sem regredir a estabilidade do `e41a20f`!
 
-1. **Passo 1 — Confirmar baseline `afceb3d` + checar Crash Reporter no exit:**
-   - A build limpa de `afceb3d` já está compilada em `target\release\`. Confirmar se o aviso de crash ao fechar o Premiere finalmente sumiu com o `release_all_now()` síncrono em `WM_DESTROY`/`WM_QUIT`.
-2. **Passo 2 — Zerar os "poucos saltos" no final do easing (mudança minúscula e 100% segura em `smooth_timeline.rs`):**
-   - Hoje `idle_timeout` em `afceb3d` está em `145 ms` e, quando dispara antes de convergir, pula direto pra `st.zoom_target_log` / `st.scroll_target_tick`.
-   - Subir `idle_timeout` para `450 ms` e, caso dispare, dar commit em `st.zoom_cur_log` / `st.scroll_cur_tick` (onde a tela já está — **zero teleporte**). Testar isoladamente!
-3. **Passo 3 — Acelerar Hand Tool (`H`) e Pan com botão do meio (isolado, SEM tocar em `view+0x1C8` e SEM scrollbar falsa):**
-   - Primeiro adicionar 5 linhas de log temporário para confirmar os valores reais de `SetViewRange` durante drag com botão do meio / Hand Tool (absoluto vs. incremental) e depois ligar no `drive_display_list_frame` com commit limpo no `WM_MBUTTONUP`/`WM_LBUTTONUP`.
-4. **Passo 4 — Scrollbar horizontal viva a 144 FPS (isolado):**
-   - Primeiro logar `sb_model+0x18/+0x20` em runtime para validar se realmente batem com `[0, total_ticks]` da sequência; só depois renderizar a scrollbar viva (ou chamar o repaint só da faixa da scrollbar).
-5. **Passo 5 — Scroll vertical contínuo (`0x2209A990`):**
-   - Lembrar que tracks de vídeo (`V1..V14`) e áudio (`A1..A11`) rolam de forma **independente** acima/abaixo da linha divisória V/A.
-6. **Passo 6 — Finalização pro dia a dia:**
+1. ~~**Passo 1 — Finalizar centralização exata do Zoom pelo Teclado + Playhead 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
+2. ~~**Passo 3 (antecipado) — Scrollbar Horizontal & Bolinhas `O` de Zoom a 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
+3. **Próximo Passo — Scroll Vertical Smooth a 144 FPS (`Ctrl + Wheel` nas tracks `V1..V14` e `A1..A11`):**
+   - Já temos o disassembly completo de `TrackSectionScrollModel::VerticalScroll (+0x2209A990)` (`+0xF0` viewport_h, `+0x104` scroll_pos, `+0x108` content_h, `delta = ±17 px`, retorna `u8`).
+   - Capturar a faixa exata `[band_top, band_bottom]` (respeitando Vídeo e Áudio 100% independentes + Track Headers deslizando juntos) e animar a 144 FPS com a mesma curva exponencial suave + pré-captura vertical silenciosa!
+4. **Passo Final — Promoção & Polimento pro dia a dia:**
    - Promover `exp/drawbot-display-list` para `main`.
    - Adicionar modo `--watch` / auto-attach no `pmm.exe` (para anexar automaticamente sempre que o Premiere abrir).

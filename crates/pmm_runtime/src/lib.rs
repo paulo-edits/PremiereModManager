@@ -207,10 +207,15 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
             }
         }
         WM_LBUTTONUP => {
+            let down_y = LBUTTON_DOWN_Y.swap(-1, Ordering::Relaxed);
             LBUTTON_DOWN_X.store(-1, Ordering::Relaxed);
-            LBUTTON_DOWN_Y.store(-1, Ordering::Relaxed);
             if !mods::smooth_timeline::finish_drag() {
-                mods::drawbot_display_list::invalidate_pyramid();
+                // Clicking/scrubbing strictly inside the Timecode Ruler (y in 28..56) only moves
+                // the Playhead; because tiles are Playhead-free, keep the GPU pyramid intact!
+                let ruler_only = down_y >= 28 && down_y < 56;
+                if !ruler_only {
+                    mods::drawbot_display_list::invalidate_pyramid();
+                }
             }
         }
         WM_RBUTTONDOWN => {
@@ -268,8 +273,11 @@ unsafe extern "system" fn hook_DispatchMessageW(msg: *const MSG) -> LRESULT {
 
     if is_keydown {
         let vk = (*msg).wParam;
+        // Modifiers, tool switches (H/V/Z), and Play/Pause (Space=0x20) never alter clips/waveforms
+        // and tiles are Playhead-free — preserve the GPU pyramid for instant 144 FPS response!
         let is_mod_or_tool = (vk >= 0x10 && vk <= 0x12)
             || (vk >= 0xA0 && vk <= 0xA5)
+            || vk == 0x20
             || vk == 0x48
             || vk == 0x56
             || vk == 0x5A;

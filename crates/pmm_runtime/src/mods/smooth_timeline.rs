@@ -55,6 +55,44 @@ pub fn set_active_wheel_hwnd(hwnd: HWND) {
     gpu_timeline::set_timeline_parent_hwnd(hwnd);
 }
 
+/// Returns the current on-screen GPU camera `(start_tick, zoom_scale)` whenever any 144 FPS
+/// animation or Hand Tool drag is actively driving the GPU pyramid (used to prevent partial
+/// playback Playhead repaints from flashing at shifted pre-capture coordinates).
+pub fn current_gpu_pose() -> Option<(f64, f64)> {
+    ANIM.try_with(|cell| {
+        let Ok(st) = cell.try_borrow() else {
+            return None;
+        };
+        if st.sb_drag_active && st.sb_drag_scale > 0.0 {
+            let lbtn = unsafe { (GetKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 };
+            if lbtn {
+                return Some((st.sb_drag_cur_start, st.sb_drag_scale));
+            }
+        }
+        if st.drag_active && st.drag_scale > 0.0 {
+            let lbtn = unsafe { (GetKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 };
+            if lbtn {
+                return Some((st.drag_cur_tick, st.drag_scale));
+            }
+        }
+        if !st.gpu_active || st.last_input.elapsed().as_millis() > 600 {
+            return None;
+        }
+        if st.kzoom_active {
+            Some((st.kzoom_cur_start, st.kzoom_cur_log.exp()))
+        } else if st.glide_active {
+            Some((st.glide_cur_start, st.glide_cur_scale))
+        } else if st.zoom_active {
+            Some((st.zoom_cur_start_tick, st.zoom_cur_log.exp()))
+        } else if st.scroll_active {
+            Some((st.scroll_cur_tick, st.scroll_scale))
+        } else {
+            None
+        }
+    })
+    .unwrap_or(None)
+}
+
 struct AnimState {
     timer_hwnd: usize,
     last_tick: Instant,
@@ -100,6 +138,15 @@ struct AnimState {
     drag_vel_tps: f64,
     drag_last_move: Instant,
     drag_last_present: Instant,
+    sb_drag_active: bool,
+    sb_drag_view: usize,
+    sb_drag_hwnd: usize,
+    sb_drag_down_x: i32,
+    sb_drag_start_0: f64,
+    sb_drag_end_0: f64,
+    sb_drag_cur_start: f64,
+    sb_drag_scale: f64,
+    sb_drag_last_present: Instant,
     in_callback: bool,
 }
 
@@ -151,6 +198,15 @@ impl Default for AnimState {
             drag_vel_tps: 0.0,
             drag_last_move: now,
             drag_last_present: now,
+            sb_drag_active: false,
+            sb_drag_view: 0,
+            sb_drag_hwnd: 0,
+            sb_drag_down_x: 0,
+            sb_drag_start_0: 0.0,
+            sb_drag_end_0: 0.0,
+            sb_drag_cur_start: 0.0,
+            sb_drag_scale: 0.0,
+            sb_drag_last_present: now,
             in_callback: false,
         }
     }
@@ -246,12 +302,15 @@ pub fn on_destroy() {
             st.kzoom_active = false;
             st.glide_active = false;
             st.drag_active = false;
+            st.sb_drag_active = false;
             st.zoom_view = 0;
             st.scroll_view = 0;
             st.kzoom_view = 0;
             st.glide_view = 0;
             st.drag_view = 0;
             st.drag_hwnd = 0;
+            st.sb_drag_view = 0;
+            st.sb_drag_hwnd = 0;
         }
     });
 }
@@ -270,6 +329,21 @@ pub unsafe fn finish_drag() -> bool {
     let action = ANIM
         .try_with(|cell| {
             let mut st = cell.borrow_mut();
+            if st.sb_drag_active {
+                st.sb_drag_active = false;
+                drawbot_display_list::clear_sb_drag_visual();
+                let view = st.sb_drag_view as *mut c_void;
+                let hwnd = st.sb_drag_hwnd as HWND;
+                let cur_tick = st.sb_drag_cur_start.max(0.0);
+                let scale = st.sb_drag_scale;
+                st.sb_drag_view = 0;
+                st.sb_drag_hwnd = 0;
+                if view.is_null() || !(scale > 0.0 && scale.is_finite()) {
+                    return DragFinish::None;
+                }
+                // Exact 1:1 drop on scrollbar / zoom-handle release (no flick inertia)
+                return DragFinish::CommitNow(view, hwnd, cur_tick.round() as i64, scale);
+            }
             if !st.drag_active {
                 return DragFinish::None;
             }
@@ -335,10 +409,13 @@ pub unsafe fn finish_drag() -> bool {
             if !p.is_null() {
                 let tramp: FnSetViewRange = std::mem::transmute(p);
                 let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = true);
-                tramp(view, tick, scale, 1, 1);
+                tramp(view, tick, scale, 1, 0);
+                if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                drawbot_display_list::flush_deferred_playhead(view);
                 let _ = ANIM.try_with(|c| c.borrow_mut().in_callback = false);
-            }
-            if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            } else if drawbot_display_list::is_enabled() && !hwnd.is_null() && IsWindow(hwnd) != 0 {
                 InvalidateRect(hwnd, null(), 0);
             }
             true
@@ -386,6 +463,8 @@ pub fn cancel_animations() {
         st.kzoom_active = false;
         st.glide_active = false;
         st.drag_active = false;
+        st.sb_drag_active = false;
+        drawbot_display_list::clear_sb_drag_visual();
         if st.timer_hwnd != 0 {
             let h = st.timer_hwnd as HWND;
             st.timer_hwnd = 0;
@@ -406,6 +485,7 @@ pub fn cancel_animations() {
                 let tramp: FnSetViewRange = std::mem::transmute(p);
                 ANIM.with(|c| c.borrow_mut().in_callback = true);
                 tramp(view, tick, scale, 1, 1);
+                drawbot_display_list::flush_deferred_playhead(view);
                 ANIM.with(|c| c.borrow_mut().in_callback = false);
             }
         }
@@ -416,6 +496,7 @@ pub fn cancel_animations() {
 #[derive(Default)]
 struct DriveResult {
     rendered: bool,
+    precaptured: bool,
     clamped_max_scale: Option<f64>,
     clamped_min_scale: Option<f64>,
     clamped_max_start: Option<f64>,
@@ -445,7 +526,9 @@ unsafe fn drive_display_list_frame(
             if !tramp_p.is_null() {
                 let tramp: FnSetViewRange = std::mem::transmute(tramp_p);
                 drawbot_display_list::set_silent_replay_pose(Some((cur_start, cur_scale)));
-                tramp(view, cap_start, cap_scale, 1, 1);
+                // Pass redraw=0 so Premiere updates its view model without triggering a stale
+                // partial UI_DrawNow() before our full-client silent tile capture below!
+                tramp(view, cap_start, cap_scale, 1, 0);
                 // Sync ground-truth Premiere view state (already clamped by SetViewRange) before UpdateWindow!
                 let actual_start = *((view as *const u8).add(0x1C8) as *const i64);
                 let actual_scale = *((view as *const u8).add(0x1D0) as *const f64);
@@ -466,6 +549,7 @@ unsafe fn drive_display_list_frame(
                 InvalidateRect(hwnd, null(), 0);
                 UpdateWindow(hwnd);
                 drawbot_display_list::set_silent_replay_pose(None);
+                res.precaptured = true;
                 if drawbot_display_list::take_silent_presented() {
                     res.rendered = true;
                     return res;
@@ -577,13 +661,17 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         let dest_start = (st.zoom_cur_start_tick + dest_delta).max(0.0);
 
         ensure_timer(&mut st);
+        let try_gpu = drawbot_display_list::is_enabled() || gpu_timeline::is_enabled();
+        if try_gpu {
+            st.gpu_active = true;
+        }
         st.in_callback = true;
         Some((
             st.zoom_cur_start_tick,
             next_scale,
             dest_start,
             dest_scale,
-            drawbot_display_list::is_enabled() || gpu_timeline::is_enabled(),
+            try_gpu,
         ))
     });
 
@@ -616,6 +704,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
             });
             return;
         }
+        ANIM.with(|c| c.borrow_mut().gpu_active = false);
         tramp(this, &next_scale, &anchor_raw);
         // If pyramid has no tiles yet, force a full-client (0,0)-(W,H) paint so Tile #1 captures with intact Ruler & Headers!
         if drawbot_display_list::is_enabled() && !hwnd.is_null() {
@@ -744,6 +833,9 @@ unsafe extern "system" fn hook_SetViewRange(
                             } else if log_ratio > 0.0 {
                                 st.kzoom_focus_tick = vis_start + center_px * vis_scale * tps;
                                 st.kzoom_clamped_zero = false;
+                            } else if let Some(pt) = drawbot_display_list::live_playhead_tick() {
+                                st.kzoom_focus_tick = pt as f64;
+                                st.kzoom_clamped_zero = false;
                             } else {
                                 st.kzoom_focus_tick = 0.0;
                                 st.kzoom_clamped_zero = true;
@@ -807,6 +899,7 @@ unsafe extern "system" fn hook_SetViewRange(
                         };
 
                         ensure_timer(&mut st);
+                        st.gpu_active = true;
                         st.in_callback = true;
                         Some((next_start, next_scale, dest_start, dest_scale, center_px))
                     });
@@ -825,6 +918,7 @@ unsafe extern "system" fn hook_SetViewRange(
                         }
                         ANIM.with(|c| {
                             let mut st = c.borrow_mut();
+                            st.gpu_active = false;
                             st.kzoom_active = false;
                             st.in_callback = false;
                         });
@@ -869,6 +963,7 @@ unsafe extern "system" fn hook_SetViewRange(
                         st.glide_cur_scale = next_scale;
 
                         ensure_timer(&mut st);
+                        st.gpu_active = true;
                         st.in_callback = true;
                         Some((next_start, next_scale, target_s, target_sc))
                     });
@@ -886,6 +981,7 @@ unsafe extern "system" fn hook_SetViewRange(
                         }
                         ANIM.with(|c| {
                             let mut st = c.borrow_mut();
+                            st.gpu_active = false;
                             st.glide_active = false;
                             st.in_callback = false;
                         });
@@ -898,7 +994,6 @@ unsafe extern "system" fn hook_SetViewRange(
         }
 
         if moved
-            && !scale_changed
             && msg_kind == WM_MOUSEMOVE
             && (wparam & MK_LBUTTON) != 0
             && !msg_hwnd.is_null()
@@ -915,6 +1010,8 @@ unsafe extern "system" fn hook_SetViewRange(
                 0
             };
             let client_w = (rc.right - rc.left).max(200) as f64;
+            let hw = (*((this as *const u8).add(0x1A8) as *const i32)).clamp(80, 1200) as f64;
+            let track_w = (client_w - hw - 30.0).max(64.0);
             let down_x = crate::lbutton_down_x();
             let down_y = crate::lbutton_down_y();
             let started_on_sb = client_h > 80
@@ -926,9 +1023,97 @@ unsafe extern "system" fn hook_SetViewRange(
                 && start_tick != cur_tick
                 && ((start_tick > cur_tick) == (x > down_x));
 
-            // Accelerate Hand Tool (H) pans with smooth release inertia; let horizontal scrollbar
-            // drags, ruler playhead scrubs, and clip/playhead edge auto-scroll run natively.
-            if !started_on_sb && !started_on_ruler && !is_edge_autoscroll {
+            // 1. Horizontal Zoom/ScrollBar drag (panning the bar OR dragging left/right O zoom handles) at 144 FPS!
+            if started_on_sb {
+                drawbot_display_list::set_timeline_hwnd(msg_hwnd);
+                redraw_coalescer::mark_input_burst();
+
+                let tps = gpu_timeline::TICKS_PER_SEC;
+                let view_ticks = track_w * zoom_scale * tps;
+
+                enum SbStep {
+                    Skip,
+                    Throttle,
+                    Render(f64, f64, f64, f64, f64), // (cur_s, cur_sc, look_s, look_sc, anchor_px)
+                }
+
+                let step = ANIM.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    if st.in_callback {
+                        return SbStep::Skip;
+                    }
+                    let now = Instant::now();
+                    let is_first = !st.sb_drag_active || st.sb_drag_view != this as usize;
+                    let prev_start = if is_first {
+                        drawbot_display_list::begin_sb_drag_visual();
+                        st.sb_drag_active = true;
+                        st.sb_drag_view = this as usize;
+                        st.sb_drag_hwnd = msg_hwnd as usize;
+                        st.sb_drag_down_x = if down_x >= 0 { down_x } else { x };
+                        st.sb_drag_start_0 = cur_tick as f64;
+                        st.sb_drag_end_0 = cur_tick as f64 + track_w * cur_scale * tps;
+                        cur_tick as f64
+                    } else {
+                        st.sb_drag_cur_start
+                    };
+
+                    st.sb_drag_cur_start = (start_tick as f64).max(0.0);
+                    st.sb_drag_scale = zoom_scale;
+
+                    // Pure bar pan uses 1:1 mouse dx when min-width clamped; O-handle zoom uses
+                    // Premiere's exact symmetric (start_tick, zoom_scale) via the captured snapshot!
+                    let dx = (x - st.sb_drag_down_x) as f32;
+                    if !scale_changed {
+                        drawbot_display_list::update_sb_drag_pan(dx);
+                    } else {
+                        drawbot_display_list::update_sb_drag_zoom();
+                    }
+
+                    if !is_first && now.duration_since(st.sb_drag_last_present).as_micros() < 6000 {
+                        return SbStep::Throttle;
+                    }
+                    st.sb_drag_last_present = now;
+                    st.in_callback = true;
+
+                    let (look_s, look_sc, anchor_px) = if !scale_changed {
+                        let dir = (st.sb_drag_cur_start - prev_start).signum();
+                        let la = (st.sb_drag_cur_start + dir * view_ticks * 0.20).max(0.0);
+                        (la, zoom_scale, 0.0)
+                    } else {
+                        (st.sb_drag_cur_start, zoom_scale, track_w * 0.5)
+                    };
+
+                    SbStep::Render(st.sb_drag_cur_start, zoom_scale, look_s, look_sc, anchor_px)
+                });
+
+                match step {
+                    SbStep::Throttle => return,
+                    SbStep::Render(cs, csc, ls, lsc, anc) => {
+                        let drive_res =
+                            drive_display_list_frame(msg_hwnd, this, cs, csc, ls, lsc, anc);
+                        // If silent pre-capture overscanned Premiere's view state, immediately restore
+                        // the exact mouse-tracked (start_tick, zoom_scale) with notify=0, redraw=0 so
+                        // Premiere's active UI_ScrollBar drag tracker never drifts!
+                        if drive_res.precaptured {
+                            tramp(this, start_tick, zoom_scale, 0, 0);
+                            drawbot_display_list::notify_view_state(this, start_tick, zoom_scale);
+                        }
+                        ANIM.with(|c| c.borrow_mut().in_callback = false);
+                        if drive_res.rendered {
+                            return;
+                        }
+                        ANIM.with(|c| c.borrow_mut().sb_drag_active = false);
+                        tramp(this, start_tick, zoom_scale, notify, redraw);
+                        InvalidateRect(msg_hwnd, null(), 0);
+                        return;
+                    }
+                    SbStep::Skip => {}
+                }
+            }
+
+            // 2. Accelerate Hand Tool (H) pans with smooth release inertia; let ruler playhead scrubs
+            // and clip/playhead edge auto-scroll run natively.
+            if !scale_changed && !started_on_sb && !started_on_ruler && !is_edge_autoscroll {
                 drawbot_display_list::set_timeline_hwnd(msg_hwnd);
                 redraw_coalescer::mark_input_burst();
 
@@ -1017,6 +1202,12 @@ unsafe extern "system" fn hook_SetViewRange(
             }
         }
 
+        // While our GPU pyramid is actively animating a user gesture (wheel / kzoom / Hand Tool),
+        // ignore background playback page-turn SetViewRange calls so playback never fights the user!
+        if moved && !lbutton_held && !is_key_camera_nav && current_gpu_pose().is_some() {
+            return;
+        }
+
         tramp(this, start_tick, zoom_scale, notify, redraw);
         return;
     }
@@ -1081,12 +1272,16 @@ unsafe extern "system" fn hook_SetViewRange(
         };
         st.scroll_cur_tick = next;
         ensure_timer(&mut st);
+        let try_gpu = drawbot_display_list::is_enabled() || gpu_timeline::is_enabled();
+        if try_gpu {
+            st.gpu_active = true;
+        }
         st.in_callback = true;
         Some((
             next.max(0.0),
             st.scroll_target_tick.max(0.0),
             st.scroll_scale,
-            drawbot_display_list::is_enabled() || gpu_timeline::is_enabled(),
+            try_gpu,
         ))
     });
 
@@ -1119,6 +1314,7 @@ unsafe extern "system" fn hook_SetViewRange(
             });
             return;
         }
+        ANIM.with(|c| c.borrow_mut().gpu_active = false);
         tramp(this, next_tick.round() as i64, sc, notify, redraw);
         if drawbot_display_list::is_enabled() && !hwnd.is_null() {
             InvalidateRect(hwnd, null(), 0);
@@ -1415,12 +1611,14 @@ pub unsafe fn on_ui_timer_tick() {
             redraw_coalescer::clear_burst();
             let tramp: FnSetViewRange =
                 std::mem::transmute(TRAMP_SET_VIEW_RANGE.load(Ordering::Acquire));
-            tramp(view, start_tick, scale, 1, 1);
-            // Force a full-client repaint after commit so drawbot_display_list captures a fresh full-viewport GPU tile!
+            // Pass redraw=0 and invalidate full client BEFORE flushing deferred playhead so
+            // flush_deferred_playhead's UI_DrawNow() paints atomically without a stale pre-flush Playhead!
+            tramp(view, start_tick, scale, 1, 0);
             let hwnd = ACTIVE_WHEEL_HWND.load(Ordering::Acquire);
             if drawbot_display_list::is_enabled() && !hwnd.is_null() {
                 InvalidateRect(hwnd, null(), 0);
             }
+            drawbot_display_list::flush_deferred_playhead(view);
             ANIM.with(|c| c.borrow_mut().in_callback = false);
         }
         Step::NativeZoom(view, scale, anchor) => {

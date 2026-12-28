@@ -1,6 +1,6 @@
 #![allow(non_snake_case)]
 
-use crate::mods::d2d_bitmap_pool;
+use crate::mods::{d2d_bitmap_pool, drawbot_display_list};
 use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::pe::hook_iat_main;
@@ -51,8 +51,6 @@ type FnDeleteObject = unsafe extern "system" fn(*mut c_void) -> BOOL;
 
 type FnComAddRef = unsafe extern "system" fn(*mut c_void) -> u32;
 type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
-type FnCreateRectGeom =
-    unsafe extern "system" fn(*mut c_void, *const [f32; 4], *mut *mut c_void) -> i32;
 type FnRtDrawLine =
     unsafe extern "system" fn(*mut c_void, u64, u64, *mut c_void, f32, *mut c_void);
 type FnRtDrawRect =
@@ -70,7 +68,6 @@ type FnRtDrawBitmap = unsafe extern "system" fn(
     u32,
     *const [f32; 4],
 );
-type FnRtPushClip = unsafe extern "system" fn(*mut c_void, *const [f32; 4], u32);
 
 static TRAMP_BRUSH_GET_OR_CREATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_BUILD_PATH_GEOMETRY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -85,18 +82,78 @@ static ORIG_DELETE_OBJECT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static RGN_HITS: AtomicU64 = AtomicU64::new(0);
 static RGN_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-static HOOKED_RT_VTBL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ORIG_RT_DRAW_GEOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ORIG_RT_FILL_GEOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ORIG_RT_DRAW_BITMAP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
-static ORIG_RT_PUSH_CLIP: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+// Support hooking up to 8 distinct ID2D1RenderTarget vtables (e.g. HwndRT, BitmapRT, DCRT, WIC)
+// so bucketed DrawBitmap & aliased scissor work identically on both onscreen and offscreen targets!
+const MAX_RT_VTBLS: usize = 8;
+static RT_VTBLS: [AtomicUsize; MAX_RT_VTBLS] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
+static ORIG_RT_DRAW_LINE_ARR: [AtomicPtr<c_void>; MAX_RT_VTBLS] = [
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+];
+static ORIG_RT_FILL_RECT_ARR: [AtomicPtr<c_void>; MAX_RT_VTBLS] = [
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+];
+static ORIG_RT_DRAW_GEOM_ARR: [AtomicPtr<c_void>; MAX_RT_VTBLS] = [
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+];
+static ORIG_RT_FILL_GEOM_ARR: [AtomicPtr<c_void>; MAX_RT_VTBLS] = [
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+];
+static ORIG_RT_DRAW_BITMAP_ARR: [AtomicPtr<c_void>; MAX_RT_VTBLS] = [
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+    AtomicPtr::new(null_mut()),
+];
+
+static TILE_VLINE_LOGS: AtomicU64 = AtomicU64::new(0);
+static TILE_VLINE_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 static CACHE_GEN: AtomicU64 = AtomicU64::new(1);
 static BRUSH_HITS: AtomicU64 = AtomicU64::new(0);
 static BRUSH_TOTAL: AtomicU64 = AtomicU64::new(0);
 static GEOM_HITS: AtomicU64 = AtomicU64::new(0);
 static GEOM_TOTAL: AtomicU64 = AtomicU64::new(0);
-static DUMMY_GEOM_HITS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 unsafe fn com_addref(p: *mut c_void) {
@@ -161,13 +218,6 @@ pub unsafe fn release_all_now() {
             }
         }
     });
-    let _ = DUMMY_RECT_GEOM.try_with(|c| {
-        let (_, p) = c.get();
-        if p != 0 {
-            com_release(p as *mut c_void);
-            c.set((0, 0));
-        }
-    });
     let fac = CACHED_D2D_FACTORY.swap(null_mut(), Ordering::AcqRel);
     if !fac.is_null() {
         com_release(fac);
@@ -186,7 +236,6 @@ thread_local! {
     static TLS_SOLID_CACHE: RefCell<Option<SolidBrushCache>> = const { RefCell::new(None) };
     static TLS_GEOM_CACHE: RefCell<Option<GeomCache>> = const { RefCell::new(None) };
     static LAST_FAST_GEOM: Cell<FastGeomKind> = const { Cell::new(FastGeomKind::None) };
-    static DUMMY_RECT_GEOM: Cell<(u64, usize)> = const { Cell::new((0, 0)) };
     static TLS_RGN_CACHE: RefCell<RegionCache> = const { RefCell::new(RegionCache::new()) };
 }
 
@@ -440,6 +489,21 @@ unsafe extern "system" fn hook_DeleteObject(ho: *mut c_void) -> BOOL {
     orig(ho)
 }
 
+#[inline]
+unsafe fn find_rt_vtbl_slot(rt: *mut c_void) -> Option<usize> {
+    let vtbl = *(rt as *const usize);
+    for i in 0..MAX_RT_VTBLS {
+        let v = RT_VTBLS[i].load(Ordering::Acquire);
+        if v == vtbl {
+            return Some(i);
+        }
+        if v == 0 {
+            break;
+        }
+    }
+    None
+}
+
 unsafe fn install_rt_vtable_hooks(rt: *mut c_void) {
     if rt.is_null() {
         return;
@@ -448,49 +512,190 @@ unsafe fn install_rt_vtable_hooks(rt: *mut c_void) {
     if vtbl.is_null() {
         return;
     }
-    if HOOKED_RT_VTBL
-        .compare_exchange(
-            null_mut(),
-            vtbl as *mut c_void,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        )
-        .is_err()
-    {
-        return;
+    let vtbl_addr = vtbl as usize;
+    let mut slot_idx = None;
+    for i in 0..MAX_RT_VTBLS {
+        let cur = RT_VTBLS[i].load(Ordering::Acquire);
+        if cur == vtbl_addr {
+            return;
+        }
+        if cur == 0 {
+            if RT_VTBLS[i]
+                .compare_exchange(0, vtbl_addr, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot_idx = Some(i);
+                break;
+            }
+            if RT_VTBLS[i].load(Ordering::Acquire) == vtbl_addr {
+                return;
+            }
+        }
     }
+    let Some(idx) = slot_idx else {
+        return;
+    };
 
-    // Hook vtbl[22] DrawGeometry, vtbl[23] FillGeometry, vtbl[26] DrawBitmap, vtbl[45] PushAxisAlignedClip
-    // Note: slots 48..=49 (BeginDraw/EndDraw) belong to drawbot_display_list — completely disjoint!
-    let slot_22 = vtbl.add(22);
+    // Hook vtbl[15] DrawLine, vtbl[17] FillRectangle, vtbl[22] DrawGeometry, vtbl[23] FillGeometry,
+    // vtbl[26] DrawBitmap.
+    // Note: keep vtbl[45] PushAxisAlignedClip native (forcing ALIASED clips 1px off tiny M/S icons!),
+    // and slots 48..=49 (BeginDraw/EndDraw) belong to drawbot_display_list — completely disjoint!
+    let slot_15 = vtbl.add(15);
     let mut old_prot: DWORD = 0;
-    if VirtualProtect(slot_22 as *mut c_void, 24 * 8, PAGE_READWRITE, &mut old_prot) != 0 {
-        ORIG_RT_DRAW_GEOM.store(*vtbl.add(22), Ordering::Release);
-        ORIG_RT_FILL_GEOM.store(*vtbl.add(23), Ordering::Release);
-        ORIG_RT_DRAW_BITMAP.store(*vtbl.add(26), Ordering::Release);
-        ORIG_RT_PUSH_CLIP.store(*vtbl.add(45), Ordering::Release);
+    if VirtualProtect(slot_15 as *mut c_void, 12 * 8, PAGE_READWRITE, &mut old_prot) != 0 {
+        ORIG_RT_DRAW_LINE_ARR[idx].store(*vtbl.add(15), Ordering::Release);
+        ORIG_RT_FILL_RECT_ARR[idx].store(*vtbl.add(17), Ordering::Release);
+        ORIG_RT_DRAW_GEOM_ARR[idx].store(*vtbl.add(22), Ordering::Release);
+        ORIG_RT_FILL_GEOM_ARR[idx].store(*vtbl.add(23), Ordering::Release);
+        ORIG_RT_DRAW_BITMAP_ARR[idx].store(*vtbl.add(26), Ordering::Release);
 
+        *vtbl.add(15) = hook_RtDrawLine as *mut c_void;
+        *vtbl.add(17) = hook_RtFillRectangle as *mut c_void;
         *vtbl.add(22) = hook_RtDrawGeometry as *mut c_void;
         *vtbl.add(23) = hook_RtFillGeometry as *mut c_void;
         *vtbl.add(26) = hook_RtDrawBitmap as *mut c_void;
-        *vtbl.add(45) = hook_RtPushAxisAlignedClip as *mut c_void;
 
         let mut dummy: DWORD = 0;
-        VirtualProtect(slot_22 as *mut c_void, 24 * 8, old_prot, &mut dummy);
+        VirtualProtect(slot_15 as *mut c_void, 12 * 8, old_prot, &mut dummy);
         log_line(
             "drawbot_accel",
-            "Hooked ID2D1RenderTarget vtable: HW FillRect/DrawLine + Bucketed DrawBitmap + Aliased HW Scissor",
+            &format!(
+                "Hooked ID2D1RenderTarget vtable #{idx} ({:p}): HW FillRect/DrawLine + Bucketed DrawBitmap",
+                vtbl
+            ),
         );
     }
 }
 
-unsafe extern "system" fn hook_RtPushAxisAlignedClip(
+#[repr(C)]
+struct GuidLocal {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+const IID_ID2D1_SOLID_COLOR_BRUSH: GuidLocal = GuidLocal {
+    d1: 0x2cd906a9,
+    d2: 0x12e2,
+    d3: 0x11dc,
+    d4: [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9],
+};
+
+unsafe fn query_solid_brush_rgba(brush: *mut c_void) -> Option<[f32; 4]> {
+    if brush.is_null() {
+        return None;
+    }
+    type FnQi = unsafe extern "system" fn(*mut c_void, *const GuidLocal, *mut *mut c_void) -> i32;
+    // ID2D1SolidColorBrush::GetColor is vtbl[9] (returns D2D1_COLOR_F via hidden sret pointer on x64 MSVC!)
+    type FnGetColor = unsafe extern "system" fn(*mut c_void, *mut [f32; 4]) -> *mut [f32; 4];
+    let vtbl = *(brush as *const *const *const c_void);
+    let qi: FnQi = std::mem::transmute(*vtbl.add(0));
+    let mut sb: *mut c_void = null_mut();
+    if qi(brush, &IID_ID2D1_SOLID_COLOR_BRUSH, &mut sb) >= 0 && !sb.is_null() {
+        let svtbl = *(sb as *const *const *const c_void);
+        let get_col: FnGetColor = std::mem::transmute(*svtbl.add(9));
+        let mut col = [0.0f32; 4];
+        get_col(sb, &mut col);
+        com_release(sb);
+        return Some(col);
+    }
+    None
+}
+
+unsafe fn check_tile_vertical_playhead_line(
     rt: *mut c_void,
-    clip_rect: *const [f32; 4],
-    _antialias_mode: u32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    brush: *mut c_void,
+    kind: &str,
+) -> bool {
+    type FnGetTransform = unsafe extern "system" fn(*mut c_void, *mut [f32; 6]);
+    let vtbl = *(rt as *const *const *const c_void);
+    let get_xform: FnGetTransform = std::mem::transmute(*vtbl.add(31));
+    let mut m = [0.0f32; 6];
+    get_xform(rt, &mut m);
+    let sx0 = m[0] * x0 + m[2] * y0 + m[4];
+    let sy0 = m[1] * x0 + m[3] * y0 + m[5];
+    let sx1 = m[0] * x1 + m[2] * y1 + m[4];
+    let sy1 = m[1] * x1 + m[3] * y1 + m[5];
+    let min_x = sx0.min(sx1);
+    let max_x = sx0.max(sx1);
+    let min_y = sy0.min(sy1);
+    let max_y = sy0.max(sy1);
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if kind == "FillRect" && h >= 8.0 && h <= 18.0 && w >= 12.0 {
+        if let Some(col) = query_solid_brush_rgba(brush) {
+            drawbot_display_list::observe_tile_bottom_rect(min_x, min_y, max_x, max_y, col);
+        }
+    }
+    if w <= 3.0 && h >= 180.0 {
+        let col = query_solid_brush_rgba(brush);
+        let is_blue_playhead = col.map_or(false, |c| c[2] > c[0] + 0.12 && c[2] > 0.40);
+        let n = TILE_VLINE_LOGS.fetch_add(1, Ordering::Relaxed);
+        if n < 12 {
+            log_line(
+                "playhead_diag",
+                &format!(
+                    "Tile {kind} vline #{n}: scr=({sx0:.1},{sy0:.1})..({sx1:.1},{sy1:.1}) wh=({w:.1}x{h:.1}) col={col:?} block={is_blue_playhead}"
+                ),
+            );
+        }
+        if is_blue_playhead {
+            let b = TILE_VLINE_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
+            if b == 1 || b % 50 == 0 {
+                log_line(
+                    "playhead",
+                    &format!("Blocked vertical Playhead {kind} during tile capture (#{b}, x={sx0:.1}, h={h:.1})"),
+                );
+            }
+            return true;
+        }
+    }
+    false
+}
+
+unsafe extern "system" fn hook_RtDrawLine(
+    rt: *mut c_void,
+    p0: u64,
+    p1: u64,
+    brush: *mut c_void,
+    stroke_w: f32,
+    stroke_style: *mut c_void,
 ) {
-    let orig: FnRtPushClip = std::mem::transmute(ORIG_RT_PUSH_CLIP.load(Ordering::Acquire));
-    orig(rt, clip_rect, 1); // D2D1_ANTIALIAS_MODE_ALIASED -> HW scissor rect
+    if !crate::is_shutting_down() && drawbot_display_list::is_capturing_tile() && stroke_w <= 3.0 {
+        let x0 = f32::from_bits(p0 as u32);
+        let y0 = f32::from_bits((p0 >> 32) as u32);
+        let x1 = f32::from_bits(p1 as u32);
+        let y1 = f32::from_bits((p1 >> 32) as u32);
+        if check_tile_vertical_playhead_line(rt, x0, y0, x1, y1, brush, "DrawLine") {
+            return;
+        }
+    }
+    if let Some(idx) = find_rt_vtbl_slot(rt) {
+        let orig: FnRtDrawLine = std::mem::transmute(ORIG_RT_DRAW_LINE_ARR[idx].load(Ordering::Acquire));
+        orig(rt, p0, p1, brush, stroke_w, stroke_style);
+    }
+}
+
+unsafe extern "system" fn hook_RtFillRectangle(
+    rt: *mut c_void,
+    rect: *const [f32; 4],
+    brush: *mut c_void,
+) {
+    if !crate::is_shutting_down() && !rect.is_null() && drawbot_display_list::is_capturing_tile() {
+        let r = *rect;
+        if check_tile_vertical_playhead_line(rt, r[0], r[1], r[2], r[3], brush, "FillRect") {
+            return;
+        }
+    }
+    if let Some(idx) = find_rt_vtbl_slot(rt) {
+        let orig: FnRtFillRect = std::mem::transmute(ORIG_RT_FILL_RECT_ARR[idx].load(Ordering::Acquire));
+        orig(rt, rect, brush);
+    }
 }
 
 unsafe extern "system" fn hook_RtFillGeometry(
@@ -509,8 +714,35 @@ unsafe extern "system" fn hook_RtFillGeometry(
             }
         }
     }
-    let orig: FnRtFillGeom = std::mem::transmute(ORIG_RT_FILL_GEOM.load(Ordering::Acquire));
-    orig(rt, geom, brush, opacity_brush);
+    if let Some(idx) = find_rt_vtbl_slot(rt) {
+        if !crate::is_shutting_down()
+            && !geom.is_null()
+            && !brush.is_null()
+            && drawbot_display_list::is_capturing_tile()
+        {
+            type FnGetTransform = unsafe extern "system" fn(*mut c_void, *mut [f32; 6]);
+            type FnGeomGetBounds =
+                unsafe extern "system" fn(*mut c_void, *const [f32; 6], *mut [f32; 4]) -> i32;
+            let rvtbl = *(rt as *const *const *const c_void);
+            let get_xform: FnGetTransform = std::mem::transmute(*rvtbl.add(31));
+            let mut m = [0.0f32; 6];
+            get_xform(rt, &mut m);
+            let gvtbl = *(geom as *const *const *const c_void);
+            let get_bounds: FnGeomGetBounds = std::mem::transmute(*gvtbl.add(4));
+            let mut b = [0.0f32; 4];
+            if get_bounds(geom, &m, &mut b) >= 0 {
+                let w = b[2] - b[0];
+                let h = b[3] - b[1];
+                if h >= 8.0 && h <= 18.0 && w >= 12.0 {
+                    if let Some(col) = query_solid_brush_rgba(brush) {
+                        drawbot_display_list::observe_tile_bottom_rect(b[0], b[1], b[2], b[3], col);
+                    }
+                }
+            }
+        }
+        let orig: FnRtFillGeom = std::mem::transmute(ORIG_RT_FILL_GEOM_ARR[idx].load(Ordering::Acquire));
+        orig(rt, geom, brush, opacity_brush);
+    }
 }
 
 unsafe extern "system" fn hook_RtDrawGeometry(
@@ -537,8 +769,10 @@ unsafe extern "system" fn hook_RtDrawGeometry(
             _ => {}
         }
     }
-    let orig: FnRtDrawGeom = std::mem::transmute(ORIG_RT_DRAW_GEOM.load(Ordering::Acquire));
-    orig(rt, geom, brush, stroke_w, stroke_style);
+    if let Some(idx) = find_rt_vtbl_slot(rt) {
+        let orig: FnRtDrawGeom = std::mem::transmute(ORIG_RT_DRAW_GEOM_ARR[idx].load(Ordering::Acquire));
+        orig(rt, geom, brush, stroke_w, stroke_style);
+    }
 }
 
 unsafe extern "system" fn hook_RtDrawBitmap(
@@ -549,16 +783,16 @@ unsafe extern "system" fn hook_RtDrawBitmap(
     interp_mode: u32,
     src_rect: *const [f32; 4],
 ) {
-    let orig: FnRtDrawBitmap = std::mem::transmute(ORIG_RT_DRAW_BITMAP.load(Ordering::Acquire));
-    if !crate::is_shutting_down()
-        && src_rect.is_null()
-        && !dest_rect.is_null()
-        && d2d_bitmap_pool::is_bucketed_bitmap(bitmap)
-    {
-        let d = *dest_rect;
-        let sub = [0.0f32, 0.0, (d[2] - d[0]).max(1.0), (d[3] - d[1]).max(1.0)];
-        orig(rt, bitmap, dest_rect, opacity, interp_mode, &sub);
+    let Some(idx) = find_rt_vtbl_slot(rt) else {
         return;
+    };
+    let orig: FnRtDrawBitmap = std::mem::transmute(ORIG_RT_DRAW_BITMAP_ARR[idx].load(Ordering::Acquire));
+    if !crate::is_shutting_down() && src_rect.is_null() {
+        if let Some((lw, lh)) = d2d_bitmap_pool::bucketed_bitmap_logical_size(bitmap) {
+            let sub = [0.0f32, 0.0, lw, lh];
+            orig(rt, bitmap, dest_rect, opacity, interp_mode, &sub);
+            return;
+        }
     }
     orig(rt, bitmap, dest_rect, opacity, interp_mode, src_rect);
 }
@@ -1070,53 +1304,9 @@ unsafe extern "system" fn hook_BuildPathGeometry(
     }
 
     let prim = detect_simple_prim(begin, byte_len);
-    if !matches!(prim, FastGeomKind::None) {
-        let cur_gen = CACHE_GEN.load(Ordering::Acquire);
-        let mut dummy = DUMMY_RECT_GEOM.with(|c| {
-            let (g, p) = c.get();
-            if g == cur_gen && p != 0 {
-                p as *mut c_void
-            } else {
-                null_mut()
-            }
-        });
-        if dummy.is_null() {
-            let mut factory = *((os_path as *const u8).add(0x38) as *const *mut c_void);
-            if factory.is_null() {
-                factory = CACHED_D2D_FACTORY.load(Ordering::Acquire);
-            }
-            if !factory.is_null() {
-                let vtbl = *(factory as *const *const *const c_void);
-                let create_rect: FnCreateRectGeom = std::mem::transmute(*vtbl.add(5));
-                let unit = [0.0f32, 0.0, 1.0, 1.0];
-                let mut gptr: *mut c_void = null_mut();
-                if create_rect(factory, &unit, &mut gptr) >= 0 && !gptr.is_null() {
-                    DUMMY_RECT_GEOM.with(|c| {
-                        let (_, old) = c.get();
-                        if old != 0 {
-                            com_release(old as *mut c_void);
-                        }
-                        c.set((cur_gen, gptr as usize));
-                    });
-                    dummy = gptr;
-                }
-            }
-        }
-        if !dummy.is_null() {
-            com_addref(dummy);
-            *out_geom = dummy;
-            tag_fast_geom(prim, dummy);
-            let n = DUMMY_GEOM_HITS.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 100000 == 0 {
-                log_line(
-                    "drawbot_accel",
-                    &format!("Zero-alloc singleton geom bypassed {n} Rect/Line COM allocations"),
-                );
-            }
-            return out_geom;
-        }
-    }
 
+    // Always build/cache real ID2D1PathGeometry objects (never substitute a 1x1 dummy!) so
+    // offscreen WIC/Bitmap render targets (Timecode Ruler ticks, vector icons) render 100% identically!
     let cmds = std::slice::from_raw_parts(begin, byte_len);
     let flags = (fill_mode & 0xFFFF) | ((closed as u32) << 16);
     let h1 = fnv1a_bytes(cmds, 0xCBF2_9CE4_8422_2325 ^ (flags as u64));
