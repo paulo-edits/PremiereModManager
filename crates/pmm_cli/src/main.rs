@@ -379,8 +379,8 @@ fn spawn_auto_attach(target: String, dll_path: PathBuf, auto_attach: Arc<AtomicB
                 let procs = list_processes(&target);
                 if let Some((pid, name)) = procs.first() {
                     if *pid != last_pid && !is_module_loaded(*pid, "pmm_runtime.dll") {
-                        // Brief grace period so Premiere finishes initializing its UI/D2D stack
-                        thread::sleep(Duration::from_millis(2500));
+                        // Grace period so Premiere finishes closing its splash screen & initializing D2D/UI
+                        thread::sleep(Duration::from_millis(5000));
                         match inject_dll(*pid, &dll_path) {
                             Ok(true) => {
                                 println!("[auto-attach] Mods carregados em {name} (PID {pid})!");

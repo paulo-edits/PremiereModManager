@@ -2163,7 +2163,15 @@ unsafe extern "system" fn hook_DcEndDraw(
                 }
             }
         }
-        return orig_end(dc, tag1, tag2);
+        let hr_p = orig_end(dc, tag1, tag2);
+        if hr_p == -2003238891 {
+            // D2DERR_WRONG_RESOURCE_DOMAIN (0x88990015): recycled RT address — self-heal all D2D caches immediately!
+            crate::mods::drawbot_accel::invalidate_drawbot_caches();
+            crate::mods::d2d_bitmap_pool::invalidate_bitmap_pool();
+            invalidate_pyramid();
+            log_line("drawbot_display_list", "Recovered from D2DERR_WRONG_RESOURCE_DOMAIN (0x88990015) — invalidated D2D caches");
+        }
+        return hr_p;
     };
 
     // 1. Finish rendering directly into our GPU ID2D1Bitmap1 texture (no Close() needed, frees all Premiere temp bitmaps immediately!)
@@ -2393,6 +2401,12 @@ unsafe extern "system" fn hook_DcEndDraw(
             }
         }
         hr_final = orig_end(dc, tag1, tag2);
+        if hr_rec == -2003238891 || hr_final == -2003238891 {
+            crate::mods::drawbot_accel::invalidate_drawbot_caches();
+            crate::mods::d2d_bitmap_pool::invalidate_bitmap_pool();
+            invalidate_pyramid();
+            log_line("drawbot_display_list", "Recovered from D2DERR_WRONG_RESOURCE_DOMAIN (0x88990015) — invalidated D2D caches");
+        }
 
         if !accepted {
             com_release(rec.cmd_list);
