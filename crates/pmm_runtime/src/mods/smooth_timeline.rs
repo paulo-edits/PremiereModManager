@@ -4,7 +4,7 @@ use crate::mods::{drawbot_display_list, gpu_timeline, redraw_coalescer};
 use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
 use pmm_core::win32::*;
-use pmm_core::{Mod, ModContext};
+use pmm_core::{log_line, Mod, ModContext};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -19,12 +19,18 @@ const SIG_SET_ZOOM: &str =
     "48 89 5C 24 10 56 57 41 56 48 83 EC 40 48 8B 81 B8 00 00 00 48 8B F1 48 81 C1 B8 00 00 00 49 8B";
 const SIG_SET_VIEW_RANGE: &str =
     "48 89 5C 24 10 C5 FB 11 54 24 18 55 56 57 48 83 EC 50 41 0F B6 E9 48 8B DA 48 8B F9 80 B9 E8 01";
+// TrackSectionScrollModel::VerticalScroll (+0x2209A990, 14-byte RIP-free prologue, 1 unique hit in .text)
+const SIG_VERTICAL_SCROLL: &str =
+    "40 57 41 57 48 83 EC 38 48 8B F9 44 8B FA 48 8B 89 80 00 00 00 48 85 C9 0F 84 CC 00 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 BF 00 00 00";
 
 type FnSetZoom = unsafe extern "system" fn(*mut c_void, *const f64, *const i64);
 type FnSetViewRange = unsafe extern "system" fn(*mut c_void, i64, f64, u8, u8);
+type FnVerticalScroll = unsafe extern "system" fn(*mut c_void, i32) -> u8;
 
 static TRAMP_SET_ZOOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_SET_VIEW_RANGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static TRAMP_VERTICAL_SCROLL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static VSCROLL_DIAG_LOGGED: AtomicBool = AtomicBool::new(false);
 
 pub static IN_WHEEL_DISPATCH: AtomicBool = AtomicBool::new(false);
 pub static KEY_HANDLED_NAV: AtomicBool = AtomicBool::new(false);
@@ -78,7 +84,9 @@ pub fn current_gpu_pose() -> Option<(f64, f64)> {
         if !st.gpu_active || st.last_input.elapsed().as_millis() > 600 {
             return None;
         }
-        if st.kzoom_active {
+        if st.vscroll_active && st.vscroll_zoom_scale > 0.0 {
+            Some((st.vscroll_start_tick, st.vscroll_zoom_scale))
+        } else if st.kzoom_active {
             Some((st.kzoom_cur_start, st.kzoom_cur_log.exp()))
         } else if st.glide_active {
             Some((st.glide_cur_start, st.glide_cur_scale))
@@ -89,6 +97,26 @@ pub fn current_gpu_pose() -> Option<(f64, f64)> {
         } else {
             None
         }
+    })
+    .unwrap_or(None)
+}
+
+/// Returns the active 144 FPS vertical track scroll pose `(band_top, band_bot, cur_offset_px, start_tick, zoom_scale)`.
+pub fn current_vscroll_pose() -> Option<(f32, f32, f32, f64, f64)> {
+    ANIM.try_with(|cell| {
+        let Ok(st) = cell.try_borrow() else {
+            return None;
+        };
+        if !st.vscroll_active || !st.gpu_active || st.last_input.elapsed().as_millis() > 600 {
+            return None;
+        }
+        Some((
+            st.vscroll_band_top,
+            st.vscroll_band_bot,
+            st.vscroll_cur_offset,
+            st.vscroll_start_tick,
+            st.vscroll_zoom_scale,
+        ))
     })
     .unwrap_or(None)
 }
@@ -147,6 +175,19 @@ struct AnimState {
     sb_drag_cur_start: f64,
     sb_drag_scale: f64,
     sb_drag_last_present: Instant,
+    vscroll_active: bool,
+    vscroll_section: usize,
+    vscroll_view: usize,
+    vscroll_hwnd: usize,
+    vscroll_band_top: f32,
+    vscroll_band_bot: f32,
+    vscroll_cur_offset: f32,
+    vscroll_target_offset: f32,
+    vscroll_premiere_offset: f32,
+    vscroll_min_offset: f32,
+    vscroll_max_offset: f32,
+    vscroll_start_tick: f64,
+    vscroll_zoom_scale: f64,
     in_callback: bool,
 }
 
@@ -207,6 +248,19 @@ impl Default for AnimState {
             sb_drag_cur_start: 0.0,
             sb_drag_scale: 0.0,
             sb_drag_last_present: now,
+            vscroll_active: false,
+            vscroll_section: 0,
+            vscroll_view: 0,
+            vscroll_hwnd: 0,
+            vscroll_band_top: 0.0,
+            vscroll_band_bot: 0.0,
+            vscroll_cur_offset: 0.0,
+            vscroll_target_offset: 0.0,
+            vscroll_premiere_offset: 0.0,
+            vscroll_min_offset: f32::NEG_INFINITY,
+            vscroll_max_offset: f32::INFINITY,
+            vscroll_start_tick: 0.0,
+            vscroll_zoom_scale: 0.0,
             in_callback: false,
         }
     }
@@ -303,6 +357,7 @@ pub fn on_destroy() {
             st.glide_active = false;
             st.drag_active = false;
             st.sb_drag_active = false;
+            st.vscroll_active = false;
             st.zoom_view = 0;
             st.scroll_view = 0;
             st.kzoom_view = 0;
@@ -311,6 +366,9 @@ pub fn on_destroy() {
             st.drag_hwnd = 0;
             st.sb_drag_view = 0;
             st.sb_drag_hwnd = 0;
+            st.vscroll_section = 0;
+            st.vscroll_view = 0;
+            st.vscroll_hwnd = 0;
         }
     });
 }
@@ -423,7 +481,63 @@ pub unsafe fn finish_drag() -> bool {
     }
 }
 
+unsafe fn commit_vscroll_if_active(sync_paint: bool) {
+    let pending = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if !st.vscroll_active {
+            return None;
+        }
+        st.vscroll_active = false;
+        let sec = st.vscroll_section as *mut c_void;
+        let view = st.vscroll_view as *mut c_void;
+        let hwnd = st.vscroll_hwnd as HWND;
+        let delta = (st.vscroll_cur_offset - st.vscroll_premiere_offset).round() as i32;
+        st.vscroll_section = 0;
+        st.vscroll_view = 0;
+        st.vscroll_hwnd = 0;
+        st.vscroll_cur_offset = 0.0;
+        st.vscroll_target_offset = 0.0;
+        st.vscroll_premiere_offset = 0.0;
+        st.vscroll_min_offset = f32::NEG_INFINITY;
+        st.vscroll_max_offset = f32::INFINITY;
+        if !st.zoom_active && !st.scroll_active && !st.kzoom_active && !st.glide_active {
+            st.gpu_active = false;
+            if st.timer_hwnd != 0 {
+                let h = st.timer_hwnd as HWND;
+                st.timer_hwnd = 0;
+                if IsWindow(h) != 0 {
+                    KillTimer(h, EASE_TIMER_ID);
+                }
+            }
+        }
+        Some((sec, view, hwnd, delta))
+    });
+
+    if let Some((sec, view, hwnd, delta)) = pending {
+        redraw_coalescer::clear_burst();
+        drawbot_display_list::clear_vscroll_tiles();
+        drawbot_display_list::invalidate_pyramid();
+        let p = TRAMP_VERTICAL_SCROLL.load(Ordering::Acquire);
+        ANIM.with(|c| c.borrow_mut().in_callback = true);
+        if delta != 0 && !sec.is_null() && !p.is_null() {
+            let tramp: FnVerticalScroll = std::mem::transmute(p);
+            let _ = tramp(sec, delta);
+        }
+        if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+            InvalidateRect(hwnd, null(), 0);
+            if sync_paint {
+                UpdateWindow(hwnd);
+            }
+        }
+        if !view.is_null() {
+            drawbot_display_list::flush_deferred_playhead(view);
+        }
+        ANIM.with(|c| c.borrow_mut().in_callback = false);
+    }
+}
+
 pub fn cancel_animations() {
+    unsafe { commit_vscroll_if_active(false) };
     let commit: Option<(*mut c_void, i64, f64)> = ANIM.with(|cell| {
         let mut st = cell.borrow_mut();
         let out = if st.gpu_active {
@@ -563,6 +677,352 @@ unsafe fn drive_display_list_frame(
     res
 }
 
+/// Resolves the exact client-coordinate vertical band `[band_top, band_bot]` for a `TrackTypeViewArea`
+/// section (Video, Audio, Captions) by calling `UI_Node::GetParentRect` (vtable slot `[7]`) on
+/// `TimelineView + 0x170` (`TrackViewArea`) and on `section`.
+unsafe fn resolve_section_band(section: *mut c_void) -> Option<(f32, f32, *mut c_void)> {
+    let (vh, track_b, view) = drawbot_display_list::current_timeline_layout_info()?;
+    if section.is_null() || view.is_null() || vh < 120.0 {
+        return None;
+    }
+    let track_view_area = *((view as *const u8).add(0x170) as *const *mut c_void);
+    if (track_view_area as usize) < 0x10000 {
+        return None;
+    }
+    let tv_vtbl = *(track_view_area as *const *const *const c_void);
+    let sec_vtbl = *(section as *const *const *const c_void);
+    if (tv_vtbl as usize) < 0x10000 || (sec_vtbl as usize) < 0x10000 {
+        return None;
+    }
+
+    type FnGetParentRect = unsafe extern "system" fn(*mut c_void, *mut [i32; 4]) -> *mut [i32; 4];
+    let tv_get_rect: FnGetParentRect = std::mem::transmute(*tv_vtbl.add(7));
+    let sec_get_rect: FnGetParentRect = std::mem::transmute(*sec_vtbl.add(7));
+    let mut tv_rc = [0i32; 4];
+    let mut sec_rc = [0i32; 4];
+    tv_get_rect(track_view_area, &mut tv_rc);
+    sec_get_rect(section, &mut sec_rc);
+
+    let vp_h = *((section as *const u8).add(0xF0) as *const i32);
+    let tv_h = if (tv_rc[3] - track_b as i32).abs() <= 12 && tv_rc[1] > 20 {
+        (tv_rc[3] - tv_rc[1]).max(64)
+    } else {
+        tv_rc[3].max(64)
+    };
+    let tv_top = if tv_rc[1] >= 28 && tv_rc[1] < 220 {
+        tv_rc[1] as f32
+    } else {
+        (track_b - tv_h as f32).max(52.0)
+    };
+
+    let sec_y = sec_rc[1] as f32;
+    let sec_h = if sec_rc[1] > 0 && ((sec_rc[3] - sec_rc[1]) - vp_h).abs() <= 24 {
+        (sec_rc[3] - sec_rc[1]) as f32
+    } else if (sec_rc[3] - vp_h).abs() <= 24 {
+        sec_rc[3] as f32
+    } else if vp_h >= 24 && vp_h <= 3000 {
+        vp_h as f32
+    } else {
+        let d = sec_rc[3] - sec_rc[1];
+        if d >= 24 {
+            d as f32
+        } else {
+            sec_rc[3] as f32
+        }
+    };
+
+    let band_top = (tv_top + sec_y).clamp(52.0, track_b - 24.0);
+    let band_bot = (band_top + sec_h).clamp(band_top + 24.0, track_b);
+
+    if !VSCROLL_DIAG_LOGGED.swap(true, Ordering::Relaxed) {
+        log_line(
+            "vscroll_diag",
+            &format!(
+                "Resolved section band: tv_rc={:?} sec_rc={:?} vp_h={} track_b={:.1} => band=({:.1}..{:.1})",
+                tv_rc, sec_rc, vp_h, track_b, band_top, band_bot
+            ),
+        );
+    }
+
+    if band_bot - band_top < 24.0 {
+        return None;
+    }
+    Some((band_top, band_bot, view))
+}
+
+#[derive(Default)]
+struct VDriveResult {
+    rendered: bool,
+    new_premiere_offset: f32,
+    clamped_min_offset: Option<f32>,
+    clamped_max_offset: Option<f32>,
+}
+
+unsafe fn drive_vscroll_frame(
+    hwnd: HWND,
+    section: *mut c_void,
+    band_top: f32,
+    band_bot: f32,
+    cur_offset: f32,
+    target_offset: f32,
+    premiere_offset: f32,
+    start_tick: f64,
+    zoom_scale: f64,
+    bypass_cooldown: bool,
+) -> VDriveResult {
+    let mut res = VDriveResult {
+        rendered: false,
+        new_premiere_offset: premiere_offset,
+        clamped_min_offset: None,
+        clamped_max_offset: None,
+    };
+    if !drawbot_display_list::is_enabled() || hwnd.is_null() || section.is_null() {
+        return res;
+    }
+    if let Some(desired_cap_offset) = drawbot_display_list::compute_vscroll_precapture(
+        hwnd,
+        band_top,
+        band_bot,
+        target_offset,
+        bypass_cooldown,
+    ) {
+        let req_delta = (desired_cap_offset - premiere_offset).round() as i32;
+        if req_delta != 0 {
+            let tramp_p = TRAMP_VERTICAL_SCROLL.load(Ordering::Acquire);
+            if !tramp_p.is_null() {
+                let tramp: FnVerticalScroll = std::mem::transmute(tramp_p);
+                let pose = (band_top, band_bot, cur_offset, start_tick, zoom_scale);
+                drawbot_display_list::set_silent_vscroll_pose(Some(pose), None);
+                let raw_before = *((section as *const u8).add(0x104) as *const i32);
+                let _ = tramp(section, req_delta);
+                let raw_after = *((section as *const u8).add(0x104) as *const i32);
+                let actual_mag = (raw_after - raw_before).abs();
+                let actual_delta = actual_mag * req_delta.signum();
+                let new_off = premiere_offset + actual_delta as f32;
+                res.new_premiere_offset = new_off;
+
+                if actual_mag < req_delta.abs() {
+                    if req_delta < 0 {
+                        res.clamped_min_offset = Some(new_off);
+                    } else {
+                        res.clamped_max_offset = Some(new_off);
+                    }
+                }
+
+                if actual_delta != 0 {
+                    let eff_cur = cur_offset.clamp(
+                        res.clamped_min_offset.unwrap_or(f32::NEG_INFINITY),
+                        res.clamped_max_offset.unwrap_or(f32::INFINITY),
+                    );
+                    let eff_pose = (band_top, band_bot, eff_cur, start_tick, zoom_scale);
+                    drawbot_display_list::set_silent_vscroll_pose(Some(eff_pose), Some(new_off));
+                    InvalidateRect(hwnd, null(), 0);
+                    UpdateWindow(hwnd);
+                    drawbot_display_list::set_silent_vscroll_pose(None, None);
+                    if drawbot_display_list::take_silent_presented() {
+                        res.rendered = true;
+                        return res;
+                    }
+                } else {
+                    drawbot_display_list::set_silent_vscroll_pose(None, None);
+                    if bypass_cooldown && new_off.abs() < 0.5 {
+                        // Already at top/bottom boundary on first notch — don't draw a shifted frame!
+                        res.rendered = true;
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+    let eff_cur = cur_offset.clamp(
+        res.clamped_min_offset.unwrap_or(f32::NEG_INFINITY),
+        res.clamped_max_offset.unwrap_or(f32::INFINITY),
+    );
+    res.rendered = drawbot_display_list::replay_gpu_vscroll_frame(
+        hwnd,
+        band_top,
+        band_bot,
+        eff_cur,
+        start_tick,
+        zoom_scale,
+    );
+    res
+}
+
+unsafe extern "system" fn hook_VerticalScroll(this: *mut c_void, delta_px: i32) -> u8 {
+    let tramp: FnVerticalScroll =
+        std::mem::transmute(TRAMP_VERTICAL_SCROLL.load(Ordering::Acquire));
+    if crate::is_shutting_down()
+        || this.is_null()
+        || delta_px == 0
+        || !IN_WHEEL_DISPATCH.load(Ordering::Relaxed)
+        || !drawbot_display_list::is_enabled()
+    {
+        return tramp(this, delta_px);
+    }
+
+    let in_cb = ANIM.with(|c| c.borrow().in_callback);
+    if in_cb {
+        return tramp(this, delta_px);
+    }
+
+    let hwnd = resolve_timeline_hwnd();
+    if hwnd.is_null() || IsWindow(hwnd) == 0 {
+        return tramp(this, delta_px);
+    }
+
+    // If switching sections (e.g. Video -> Audio mid-flight) or transitioning from a horizontal
+    // animation, commit cleanly first so vtiles[0] reflects the exact up-to-date frame.
+    let (need_commit_h, need_commit_other_v) = ANIM.with(|cell| {
+        let st = cell.borrow();
+        let other_v = st.vscroll_active && st.vscroll_section != this as usize;
+        let other_h = st.gpu_active && !st.vscroll_active;
+        (other_h, other_v)
+    });
+    if need_commit_other_v {
+        commit_vscroll_if_active(true);
+    } else if need_commit_h {
+        cancel_animations();
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
+    }
+
+    let Some((band_top, band_bot, view)) = resolve_section_band(this) else {
+        return tramp(this, delta_px);
+    };
+
+    let start_tick = *((view as *const u8).add(0x1C8) as *const i64) as f64;
+    let zoom_scale = *((view as *const u8).add(0x1D0) as *const f64);
+    if !(zoom_scale > 0.0 && zoom_scale.is_finite()) {
+        return tramp(this, delta_px);
+    }
+
+    let already_active = ANIM.with(|c| {
+        let st = c.borrow();
+        st.vscroll_active && st.vscroll_section == this as usize
+    });
+
+    if !already_active {
+        if !drawbot_display_list::seed_vscroll_base_tile(hwnd, start_tick, zoom_scale) {
+            InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
+            if !drawbot_display_list::seed_vscroll_base_tile(hwnd, start_tick, zoom_scale) {
+                return tramp(this, delta_px);
+            }
+        }
+    }
+
+    let step = ANIM.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.in_callback {
+            return None;
+        }
+        let was_active = st.vscroll_active && st.vscroll_section == this as usize;
+        let delta_f = delta_px as f32;
+        if was_active {
+            let cur_dir = st.vscroll_target_offset - st.vscroll_cur_offset;
+            if cur_dir != 0.0 && cur_dir.signum() != delta_f.signum() {
+                st.vscroll_target_offset = (st.vscroll_cur_offset + delta_f)
+                    .clamp(st.vscroll_min_offset, st.vscroll_max_offset);
+            } else {
+                st.vscroll_target_offset = (st.vscroll_target_offset + delta_f)
+                    .clamp(st.vscroll_min_offset, st.vscroll_max_offset);
+            }
+        } else {
+            st.vscroll_active = true;
+            st.vscroll_section = this as usize;
+            st.vscroll_view = view as usize;
+            st.vscroll_hwnd = hwnd as usize;
+            st.vscroll_band_top = band_top;
+            st.vscroll_band_bot = band_bot;
+            st.vscroll_cur_offset = 0.0;
+            st.vscroll_target_offset = delta_f;
+            st.vscroll_premiere_offset = 0.0;
+            st.vscroll_min_offset = f32::NEG_INFINITY;
+            st.vscroll_max_offset = f32::INFINITY;
+            st.vscroll_start_tick = start_tick;
+            st.vscroll_zoom_scale = zoom_scale;
+        }
+
+        let next_off = if was_active {
+            st.vscroll_cur_offset
+        } else {
+            st.vscroll_cur_offset + (st.vscroll_target_offset - st.vscroll_cur_offset) * 0.22
+        };
+        st.vscroll_cur_offset = next_off;
+        st.gpu_active = true;
+        ensure_timer(&mut st);
+        st.in_callback = true;
+
+        Some((
+            next_off,
+            st.vscroll_target_offset,
+            st.vscroll_premiere_offset,
+            !was_active,
+        ))
+    });
+
+    if let Some((cur_off, tgt_off, prem_off, is_first)) = step {
+        let vres = drive_vscroll_frame(
+            hwnd,
+            this,
+            band_top,
+            band_bot,
+            cur_off,
+            tgt_off,
+            prem_off,
+            start_tick,
+            zoom_scale,
+            is_first,
+        );
+        let moved = ANIM.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.vscroll_premiere_offset = vres.new_premiere_offset;
+            if let Some(mn) = vres.clamped_min_offset {
+                st.vscroll_min_offset = st.vscroll_min_offset.max(mn);
+                st.vscroll_target_offset = st.vscroll_target_offset.max(st.vscroll_min_offset);
+                st.vscroll_cur_offset = st.vscroll_cur_offset.max(st.vscroll_min_offset);
+            }
+            if let Some(mx) = vres.clamped_max_offset {
+                st.vscroll_max_offset = st.vscroll_max_offset.min(mx);
+                st.vscroll_target_offset = st.vscroll_target_offset.min(st.vscroll_max_offset);
+                st.vscroll_cur_offset = st.vscroll_cur_offset.min(st.vscroll_max_offset);
+            }
+            st.in_callback = false;
+            let hit_wall_at_zero = is_first
+                && (st.vscroll_target_offset - 0.0).abs() < 0.5
+                && (st.vscroll_premiere_offset - 0.0).abs() < 0.5;
+            if hit_wall_at_zero {
+                st.vscroll_active = false;
+                st.gpu_active = false;
+                if st.timer_hwnd != 0 {
+                    let h = st.timer_hwnd as HWND;
+                    st.timer_hwnd = 0;
+                    if IsWindow(h) != 0 {
+                        KillTimer(h, EASE_TIMER_ID);
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        if !moved {
+            drawbot_display_list::clear_vscroll_tiles();
+            WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
+            return 0;
+        }
+        if vres.rendered {
+            WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
+            return 1;
+        }
+        // Fallback if GPU replay failed
+        commit_vscroll_if_active(false);
+    }
+    tramp(this, delta_px)
+}
+
 unsafe extern "system" fn hook_SetZoomAroundPoint(
     this: *mut c_void,
     new_scale_ptr: *const f64,
@@ -585,6 +1045,7 @@ unsafe extern "system" fn hook_SetZoomAroundPoint(
         KEY_HANDLED_NAV.store(true, Ordering::Relaxed);
         redraw_coalescer::mark_input_burst();
     }
+    commit_vscroll_if_active(true);
     let target_scale = *new_scale_ptr;
     let anchor_raw = *anchor_ptr;
     let anchor_x = *(anchor_ptr as *const i32);
@@ -754,6 +1215,7 @@ unsafe extern "system" fn hook_SetViewRange(
             && cur_scale.is_finite()
             && drawbot_display_list::is_enabled()
         {
+            commit_vscroll_if_active(true);
             let hwnd = resolve_timeline_hwnd();
             if !hwnd.is_null() {
                 KEY_HANDLED_NAV.store(true, Ordering::Relaxed);
@@ -1213,6 +1675,7 @@ unsafe extern "system" fn hook_SetViewRange(
     }
 
     WHEEL_HANDLED_H_OR_Z.store(true, Ordering::Relaxed);
+    commit_vscroll_if_active(true);
     let cur_tick = *((this as *const u8).add(0x1C8) as *const i64);
     let cur_scale = *((this as *const u8).add(0x1D0) as *const f64);
 
@@ -1331,6 +1794,8 @@ pub unsafe fn on_ui_timer_tick() {
     }
     enum Step {
         None,
+        VScrollRender(HWND, *mut c_void, f32, f32, f32, f32, f32, f64, f64),
+        VScrollCommit,
         GpuRender(HWND, *mut c_void, f64, f64, f64, f64, f64),
         GpuCommit(*mut c_void, i64, f64),
         NativeZoom(*mut c_void, f64, i64),
@@ -1351,6 +1816,40 @@ pub unsafe fn on_ui_timer_tick() {
         let alpha = 1.0 - (-28.0 * dt).exp();
 
         let idle_timeout = now.duration_since(st.last_input).as_millis() > 450;
+
+        if st.vscroll_active {
+            let valpha = (1.0 - (-26.0 * dt).exp()) as f32;
+            let diff = st.vscroll_target_offset - st.vscroll_cur_offset;
+            let converged = diff.abs() < 0.6;
+            let done = converged || idle_timeout;
+            let next_off = if converged {
+                st.vscroll_target_offset
+            } else if idle_timeout {
+                st.vscroll_cur_offset
+            } else {
+                st.vscroll_cur_offset + diff * valpha
+            };
+            st.vscroll_cur_offset =
+                next_off.clamp(st.vscroll_min_offset, st.vscroll_max_offset);
+
+            if done {
+                return Step::VScrollCommit;
+            }
+            let hwnd = st.vscroll_hwnd as HWND;
+            let sec = st.vscroll_section as *mut c_void;
+            st.in_callback = true;
+            return Step::VScrollRender(
+                hwnd,
+                sec,
+                st.vscroll_band_top,
+                st.vscroll_band_bot,
+                st.vscroll_cur_offset,
+                st.vscroll_target_offset,
+                st.vscroll_premiere_offset,
+                st.vscroll_start_tick,
+                st.vscroll_zoom_scale,
+            );
+        }
 
         if st.kzoom_active {
             let tps = gpu_timeline::TICKS_PER_SEC;
@@ -1586,6 +2085,50 @@ pub unsafe fn on_ui_timer_tick() {
 
     match step {
         Step::None => {}
+        Step::VScrollRender(
+            hwnd,
+            sec,
+            band_top,
+            band_bot,
+            cur_off,
+            tgt_off,
+            prem_off,
+            start_tick,
+            zoom_scale,
+        ) => {
+            let vres = drive_vscroll_frame(
+                hwnd,
+                sec,
+                band_top,
+                band_bot,
+                cur_off,
+                tgt_off,
+                prem_off,
+                start_tick,
+                zoom_scale,
+                false,
+            );
+            ANIM.with(|c| {
+                let mut st = c.borrow_mut();
+                st.vscroll_premiere_offset = vres.new_premiere_offset;
+                if let Some(mn) = vres.clamped_min_offset {
+                    st.vscroll_min_offset = st.vscroll_min_offset.max(mn);
+                    st.vscroll_target_offset =
+                        st.vscroll_target_offset.max(st.vscroll_min_offset);
+                    st.vscroll_cur_offset = st.vscroll_cur_offset.max(st.vscroll_min_offset);
+                }
+                if let Some(mx) = vres.clamped_max_offset {
+                    st.vscroll_max_offset = st.vscroll_max_offset.min(mx);
+                    st.vscroll_target_offset =
+                        st.vscroll_target_offset.min(st.vscroll_max_offset);
+                    st.vscroll_cur_offset = st.vscroll_cur_offset.min(st.vscroll_max_offset);
+                }
+                st.in_callback = false;
+            });
+        }
+        Step::VScrollCommit => {
+            commit_vscroll_if_active(false);
+        }
         Step::GpuRender(hwnd, view, start_tick, scale, dest_start, dest_scale, anchor_px) => {
             let mut drive_res = DriveResult::default();
             if drawbot_display_list::is_enabled() {
@@ -1680,6 +2223,18 @@ impl Mod for SmoothTimelineMod {
                 ) {
                     let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
                     hooked.push(format!("SetViewRange(+0x{rva:X})"));
+                }
+            }
+            if let Some(addr) = scan_region(text_base, text_len, SIG_VERTICAL_SCROLL) {
+                if install_inline_detour(
+                    addr,
+                    14,
+                    hook_VerticalScroll as *const c_void,
+                    page.add(256),
+                    &TRAMP_VERTICAL_SCROLL,
+                ) {
+                    let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
+                    hooked.push(format!("VerticalScroll(+0x{rva:X})"));
                 }
             }
 

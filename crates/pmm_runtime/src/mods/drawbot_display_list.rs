@@ -261,6 +261,23 @@ struct CachedTile {
     last_used: u64,
 }
 
+const MAX_VTILES: usize = 6;
+
+struct VTile {
+    bmp: *mut c_void,
+    offset_px: f32,
+    last_used: u64,
+}
+
+#[derive(Copy, Clone)]
+struct VScrollPose {
+    band_top: f32,
+    band_bot: f32,
+    cur_offset_px: f32,
+    start_tick: f64,
+    zoom_scale: f64,
+}
+
 struct PyramidState {
     gen: u64,
     hwnd: HWND,
@@ -276,16 +293,64 @@ struct PyramidState {
     sb_hole_brush: *mut c_void,
     sb_snap: SbSnap,
     tiles: Vec<CachedTile>,
+    vtiles: Vec<VTile>,
     latest_idx: usize,
     use_counter: u64,
 }
 
 impl PyramidState {
+    unsafe fn clear_vtiles(&mut self) {
+        for vt in self.vtiles.drain(..) {
+            com_release(vt.bmp);
+        }
+    }
+
     unsafe fn clear_tiles(&mut self) {
+        self.clear_vtiles();
         for t in self.tiles.drain(..) {
             com_release(t.cmd_list);
         }
         self.latest_idx = 0;
+    }
+
+    unsafe fn insert_vtile(&mut self, bmp: *mut c_void, offset_px: f32) {
+        if bmp.is_null() {
+            return;
+        }
+        self.use_counter = self.use_counter.wrapping_add(1);
+        let stamp = self.use_counter;
+        for vt in &mut self.vtiles {
+            if (vt.offset_px - offset_px).abs() < 4.0 {
+                com_release(vt.bmp);
+                vt.bmp = bmp;
+                vt.offset_px = offset_px;
+                vt.last_used = stamp;
+                return;
+            }
+        }
+        if self.vtiles.len() >= MAX_VTILES {
+            // Never evict slot 0 (the base static frame holding non-scrolling chrome/section)
+            let victim = self
+                .vtiles
+                .iter()
+                .enumerate()
+                .skip(1)
+                .min_by_key(|(_, t)| t.last_used)
+                .map(|(i, _)| i)
+                .unwrap_or(1);
+            com_release(self.vtiles[victim].bmp);
+            self.vtiles[victim] = VTile {
+                bmp,
+                offset_px,
+                last_used: stamp,
+            };
+            return;
+        }
+        self.vtiles.push(VTile {
+            bmp,
+            offset_px,
+            last_used: stamp,
+        });
     }
 
     unsafe fn release_playhead_brush(&mut self) {
@@ -445,9 +510,180 @@ thread_local! {
     /// When set during a synchronous silent pre-capture, hook_DcEndDraw composites our GPU pyramid
     /// at this exact (start_tick, zoom_scale) instead of flashing the pre-captured target frame!
     static SILENT_REPLAY_POSE: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
+    static SILENT_VSCROLL_POSE: RefCell<Option<VScrollPose>> = const { RefCell::new(None) };
+    static VSCROLL_CAP_OFFSET: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
     static SILENT_PRESENTED: RefCell<bool> = const { RefCell::new(false) };
     static SB_DRAG_VISUAL: std::cell::Cell<SbDragVisual> = const { std::cell::Cell::new(SbDragVisual::None) };
     static SB_DRAG_BASE: std::cell::Cell<(f32, f32, f32, f32)> = const { std::cell::Cell::new((0.0, 0.0, 0.0, 0.0)) };
+}
+
+pub fn set_silent_vscroll_pose(
+    pose: Option<(f32, f32, f32, f64, f64)>,
+    capture_offset_px: Option<f32>,
+) {
+    SILENT_VSCROLL_POSE.with(|p| {
+        *p.borrow_mut() = pose.map(|(bt, bb, cur, st, sc)| VScrollPose {
+            band_top: bt,
+            band_bot: bb,
+            cur_offset_px: cur,
+            start_tick: st,
+            zoom_scale: sc,
+        });
+    });
+    VSCROLL_CAP_OFFSET.set(capture_offset_px);
+    if pose.is_some() {
+        SILENT_PRESENTED.with(|f| *f.borrow_mut() = false);
+    }
+}
+
+pub unsafe fn clear_vscroll_tiles() {
+    let _ = PYRAMID.try_with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(pyr) = guard.as_mut() {
+                pyr.clear_vtiles();
+            }
+        }
+    });
+}
+
+/// Seeds `vtiles[0]` from the current on-screen GPU tile at `offset_px = 0.0`.
+/// Returns `true` only if `pyr.tiles[latest_idx]` matches the live `(start_tick, zoom_scale)`.
+pub unsafe fn seed_vscroll_base_tile(hwnd: HWND, live_start_tick: f64, live_zoom_scale: f64) -> bool {
+    PYRAMID.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(pyr) = guard.as_mut() else {
+            return false;
+        };
+        pyr.check_gen();
+        if pyr.hwnd != hwnd || pyr.tiles.is_empty() {
+            return false;
+        }
+        let latest = &pyr.tiles[pyr.latest_idx];
+        let tpp = (live_zoom_scale * TICKS_PER_SEC).max(1.0);
+        let scale_ok = (latest.zoom_scale - live_zoom_scale).abs() <= live_zoom_scale * 0.002;
+        let start_ok = (latest.start_tick - live_start_tick).abs() <= tpp * 1.5;
+        if !scale_ok || !start_ok {
+            return false;
+        }
+        pyr.clear_vtiles();
+        let base_bmp = pyr.tiles[pyr.latest_idx].cmd_list;
+        if base_bmp.is_null() {
+            return false;
+        }
+        // AddRef so vtiles[0] owns its own reference independently of pyr.tiles
+        let vtbl = *(base_bmp as *const *const *const c_void);
+        type FnAddRef = unsafe extern "system" fn(*mut c_void) -> u32;
+        let addref: FnAddRef = std::mem::transmute(*vtbl.add(1));
+        addref(base_bmp);
+        pyr.insert_vtile(base_bmp, 0.0);
+        true
+    })
+}
+
+/// Checks if the vertical band `[band_top .. band_bot]` at `target_offset_px` has an uncovered
+/// edge > 2 px across `pyr.vtiles`. Returns `Some(desired_capture_offset_px)` if a silent
+/// vertical pre-capture should run!
+pub fn compute_vscroll_precapture(
+    hwnd: HWND,
+    band_top: f32,
+    band_bot: f32,
+    target_offset_px: f32,
+    bypass_cooldown: bool,
+) -> Option<f32> {
+    if !ENABLED.load(Ordering::Relaxed) || hwnd.is_null() {
+        return None;
+    }
+    let band_h = (band_bot - band_top).max(40.0);
+    let mut freq: i64 = 1;
+    unsafe { QueryPerformanceFrequency(&mut freq) };
+    let now_qpc = qpc_now();
+    if !bypass_cooldown {
+        let elapsed_ms = (now_qpc.saturating_sub(LAST_PRECAP_QPC.load(Ordering::Relaxed)) as u128
+            * 1000)
+            / (freq.max(1) as u128);
+        if elapsed_ms < 45 {
+            return None;
+        }
+    }
+
+    let res = PYRAMID.with(|cell| {
+        let guard = cell.borrow();
+        let pyr = guard.as_ref()?;
+        if pyr.hwnd != hwnd || pyr.vtiles.is_empty() {
+            return None;
+        }
+        // Each VTile captured at `vt.offset_px` covers screen Y range:
+        //   y0 = band_top + (target_offset_px - vt.offset_px)
+        //   y1 = band_bot + (target_offset_px - vt.offset_px)
+        // Equivalent in "scroll content" coordinate `c = -offset_px`:
+        //   viewport shows [v0 .. v1] where v0 = -target_offset_px, v1 = v0 + band_h
+        //   tile at `vt.offset_px` covers [t0 .. t1] where t0 = -vt.offset_px, t1 = t0 + band_h
+        let v0 = -target_offset_px;
+        let v1 = v0 + band_h;
+        let mut ivals: Vec<(f32, f32)> = Vec::with_capacity(pyr.vtiles.len());
+        for vt in &pyr.vtiles {
+            let t0 = -vt.offset_px;
+            let t1 = t0 + band_h;
+            if t1 > v0 && t0 < v1 {
+                ivals.push((t0.max(v0), t1.min(v1)));
+            }
+        }
+        if ivals.is_empty() {
+            return Some(target_offset_px);
+        }
+        ivals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let top_gap = (ivals[0].0 - v0).max(0.0);
+        let mut merged_end = ivals[0].1;
+        for &(a, b) in &ivals[1..] {
+            if a <= merged_end + 2.0 {
+                merged_end = merged_end.max(b);
+            }
+        }
+        let bot_gap = (v1 - merged_end).max(0.0);
+        let lead = (band_h * 0.65).clamp(120.0, 520.0);
+        if bot_gap > 2.0 {
+            // Need content further DOWN (more negative offset_px)
+            return Some(target_offset_px - lead);
+        }
+        if top_gap > 2.0 {
+            // Need content further UP (more positive offset_px)
+            return Some(target_offset_px + lead);
+        }
+        None
+    });
+    if res.is_some() {
+        LAST_PRECAP_QPC.store(now_qpc, Ordering::Relaxed);
+    }
+    res
+}
+
+/// Returns `(view_h, track_b, timeline_view_ptr)` for vertical band computation.
+pub fn current_timeline_layout_info() -> Option<(f32, f32, *mut c_void)> {
+    let view = TIMELINE_VIEW_PTR.load(Ordering::Acquire);
+    let hwnd = TIMELINE_HWND.load(Ordering::Acquire);
+    if view.is_null() || hwnd.is_null() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe {
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+    }
+    let vh = (rc.bottom - rc.top) as f32;
+    let tb = PYRAMID.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|p| {
+                if p.sb_snap.valid && p.sb_snap.y_top > 100.0 {
+                    Some(p.sb_snap.y_top)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((vh - BOT_SB_H).max(TOP_BAR_H + 64.0))
+    });
+    Some((vh, tb, view))
 }
 
 pub fn begin_sb_drag_visual() {
@@ -839,6 +1075,12 @@ pub unsafe fn release_all_now() {
             *g = None;
         }
     });
+    let _ = SILENT_VSCROLL_POSE.try_with(|p| {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            *g = None;
+        }
+    });
+    VSCROLL_CAP_OFFSET.set(None);
     let _ = ACTIVE_RECORD.try_with(|r| {
         if let Ok(mut g) = r.try_borrow_mut() {
             if let Some(old) = g.take() {
@@ -1223,6 +1465,227 @@ unsafe extern "system" fn hook_DcBeginDraw(dc: *mut c_void) {
         }
     }
     com_release(dc11);
+}
+
+/// Composites a 144 FPS vertical band slide (`[0 .. track_r, band_top .. band_bot]`) onto `dc11`
+/// while locking Top Bar, Ruler, other Track Section, Divider, and Scrollbars 100% intact.
+unsafe fn draw_vscroll_layers(
+    dc11: *mut c_void,
+    pyr: &mut PyramidState,
+    w: f32,
+    h: f32,
+    pose: VScrollPose,
+) {
+    if pyr.vtiles.is_empty() {
+        return;
+    }
+    let vtbl = *(dc11 as *const *const *const c_void);
+    let set_xform: FnSetTransform = std::mem::transmute(*vtbl.add(30));
+    let push_clip: FnPushClip = std::mem::transmute(*vtbl.add(45));
+    let pop_clip: FnPopClip = std::mem::transmute(*vtbl.add(46));
+    let clear_fn: FnClear = std::mem::transmute(*vtbl.add(47));
+    let draw_img: FnDrawImage = std::mem::transmute(*vtbl.add(83));
+
+    let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let hw = if !pyr.tiles.is_empty() {
+        pyr.tiles[pyr.latest_idx].header_w.clamp(80.0, w * 0.5)
+    } else {
+        REF_HEADER_W.load(Ordering::Relaxed) as f32
+    };
+    let track_r = (w - RIGHT_SB_W).max(hw + 32.0);
+    let track_b = if pyr.sb_snap.valid && pyr.sb_snap.y_top > 100.0 {
+        pyr.sb_snap.y_top
+    } else {
+        (h - BOT_SB_H).max(TOP_BAR_H + 32.0)
+    };
+    let band_top = pose.band_top.clamp(TOP_BAR_H + 24.0, track_b - 24.0);
+    let band_bot = pose.band_bot.clamp(band_top + 24.0, track_b);
+
+    // 1. Static full-window chrome + non-scrolling track section from vtiles[0]
+    set_xform(dc11, &identity);
+    draw_img(dc11, pyr.vtiles[0].bmp, null(), null(), 1, 0);
+
+    // 2. Sliding vertical track band (includes BOTH Track Headers 0..hw AND clips hw..track_r!)
+    let band_rc = [0.0f32, band_top, track_r, band_bot];
+    push_clip(dc11, &band_rc, 1);
+    clear_fn(dc11, &THEME_BG);
+
+    // Pick single closest foreground VTile + at most 1 filler VTile above or below (max 2 GPU blits!)
+    let mut best_fg: Option<(usize, f32)> = None;
+    for (i, vt) in pyr.vtiles.iter().enumerate() {
+        let dy = pose.cur_offset_px - vt.offset_px;
+        let y0 = (band_top + dy).max(band_top);
+        let y1 = (band_bot + dy).min(band_bot);
+        let vis = y1 - y0;
+        if vis > 1.0 {
+            if best_fg.map_or(true, |(_, bv)| vis > bv) {
+                best_fg = Some((i, vis));
+            }
+        }
+    }
+
+    pyr.use_counter = pyr.use_counter.wrapping_add(1);
+    let stamp = pyr.use_counter;
+    let draw_vtile_in_strip = |vt: &mut VTile, clip_t: f32, clip_b: f32| {
+        if clip_b - clip_t < 1.0 {
+            return;
+        }
+        vt.last_used = stamp;
+        let dy = pose.cur_offset_px - vt.offset_px;
+        let y0 = (band_top + dy).max(clip_t);
+        let y1 = (band_bot + dy).min(clip_b);
+        if y1 - y0 < 1.0 {
+            return;
+        }
+        let sub_rc = [0.0f32, y0, track_r, y1];
+        push_clip(dc11, &sub_rc, 1);
+        let mat = [1.0f32, 0.0, 0.0, 1.0, 0.0, dy];
+        set_xform(dc11, &mat);
+        let src_rc = [0.0f32, band_top, track_r, band_bot];
+        let src_off = [0.0f32, band_top];
+        draw_img(dc11, vt.bmp, &src_off, &src_rc, 1, 0);
+        set_xform(dc11, &identity);
+        pop_clip(dc11);
+    };
+
+    if let Some((fg_idx, _)) = best_fg {
+        let (fg_y0, fg_y1) = {
+            let dy = pose.cur_offset_px - pyr.vtiles[fg_idx].offset_px;
+            ((band_top + dy).max(band_top), (band_bot + dy).min(band_bot))
+        };
+        draw_vtile_in_strip(&mut pyr.vtiles[fg_idx], fg_y0, fg_y1);
+
+        if fg_y0 > band_top + 1.0 {
+            let mut best_t: Option<(usize, f32)> = None;
+            for (i, vt) in pyr.vtiles.iter().enumerate() {
+                if i == fg_idx {
+                    continue;
+                }
+                let dy = pose.cur_offset_px - vt.offset_px;
+                let ov = (band_bot + dy).min(fg_y0) - (band_top + dy).max(band_top);
+                if ov > 1.0 && best_t.map_or(true, |(_, bv)| ov > bv) {
+                    best_t = Some((i, ov));
+                }
+            }
+            if let Some((ti, _)) = best_t {
+                draw_vtile_in_strip(&mut pyr.vtiles[ti], band_top, fg_y0);
+            }
+        }
+        if fg_y1 < band_bot - 1.0 {
+            let mut best_b: Option<(usize, f32)> = None;
+            for (i, vt) in pyr.vtiles.iter().enumerate() {
+                if i == fg_idx {
+                    continue;
+                }
+                let dy = pose.cur_offset_px - vt.offset_px;
+                let ov = (band_bot + dy).min(band_bot) - (band_top + dy).max(fg_y1);
+                if ov > 1.0 && best_b.map_or(true, |(_, bv)| ov > bv) {
+                    best_b = Some((i, ov));
+                }
+            }
+            if let Some((bi, _)) = best_b {
+                draw_vtile_in_strip(&mut pyr.vtiles[bi], fg_y1, band_bot);
+            }
+        }
+    }
+
+    pop_clip(dc11);
+
+    // 3. Crisp Live 144 FPS Playhead Overlay on top!
+    if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) {
+        draw_live_playhead(
+            dc11,
+            pyr,
+            hw,
+            track_r,
+            track_b,
+            pose.start_tick,
+            pose.zoom_scale,
+            true,
+        );
+    }
+}
+
+/// Replays our 144 FPS Vertical Band-Slide GPU frame!
+pub unsafe fn replay_gpu_vscroll_frame(
+    hwnd: HWND,
+    band_top: f32,
+    band_bot: f32,
+    cur_offset_px: f32,
+    start_tick: f64,
+    zoom_scale: f64,
+) -> bool {
+    if crate::is_shutting_down() || !ENABLED.load(Ordering::Relaxed) || hwnd.is_null() {
+        return false;
+    }
+    let orig_begin_ptr = ORIG_DC_BEGIN_DRAW.load(Ordering::Acquire);
+    let orig_end_ptr = ORIG_DC_END_DRAW.load(Ordering::Acquire);
+    if orig_begin_ptr.is_null() || orig_end_ptr.is_null() {
+        return false;
+    }
+    let orig_begin: FnDcBeginDraw = std::mem::transmute(orig_begin_ptr);
+    let orig_end: FnDcEndDraw = std::mem::transmute(orig_end_ptr);
+
+    PYRAMID.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(pyr) = guard.as_mut() else {
+            return false;
+        };
+        pyr.check_gen();
+        if pyr.hwnd != hwnd || pyr.dc.is_null() || pyr.vtiles.is_empty() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc) == 0 {
+            return false;
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w < 120.0 || h < 80.0 {
+            return false;
+        }
+        let dc11 = com_qi(pyr.dc, &IID_ID2D1_DEVICE_CONTEXT);
+        if dc11.is_null() {
+            return false;
+        }
+        let mut bound_hdc: HDC = null_mut();
+        if pyr.rt_kind == RtKind::DcRt {
+            let dcrt = com_qi(pyr.dc, &IID_ID2D1_DC_RT);
+            if !dcrt.is_null() {
+                bound_hdc = GetDC(hwnd);
+                if !bound_hdc.is_null() {
+                    let vtbl = *(dcrt as *const *const *const c_void);
+                    let bind_dc: FnBindDc = std::mem::transmute(*vtbl.add(57));
+                    let _ = bind_dc(dcrt, bound_hdc, &rc);
+                }
+                com_release(dcrt);
+            }
+        }
+
+        let pose = VScrollPose {
+            band_top,
+            band_bot,
+            cur_offset_px,
+            start_tick,
+            zoom_scale,
+        };
+        IN_REPLAY.with(|r| *r.borrow_mut() = true);
+        orig_begin(pyr.dc);
+        draw_vscroll_layers(dc11, pyr, w, h, pose);
+        let hr = orig_end(pyr.dc, null_mut(), null_mut());
+        if !pyr.swapchain.is_null() {
+            let sc_vtbl = *(pyr.swapchain as *const *const *const c_void);
+            let present: FnSwapChainPresent = std::mem::transmute(*sc_vtbl.add(8));
+            let _ = present(pyr.swapchain, 0, 0);
+        }
+        IN_REPLAY.with(|r| *r.borrow_mut() = false);
+
+        if !bound_hdc.is_null() {
+            ReleaseDC(hwnd, bound_hdc);
+        }
+        com_release(dc11);
+        hr >= 0
+    })
 }
 
 /// Composites the multi-tile GPU Display-List Pyramid onto `dc11` (assumes BeginDraw is already active!).
@@ -1634,13 +2097,45 @@ unsafe extern "system" fn hook_DcEndDraw(
 
     let Some(rec) = rec else {
         // Partial or direct UI_DrawNow() repaint on TIMELINE_DC while smooth_timeline is animating
-        // at 144 FPS: re-composite our GPU pyramid + LIVE Playhead at the exact on-screen pose
+        // at 144 FPS: re-composite our GPU tiles + LIVE Playhead at the exact on-screen pose
         // before EndDraw so Premiere never flashes stale shifted content or a wrong-X Playhead!
         if PLAYHEAD_HOOKS_READY.load(Ordering::Relaxed) {
             let tl_hwnd = TIMELINE_HWND.load(Ordering::Acquire);
             let tl_dc = TIMELINE_DC.load(Ordering::Acquire);
             if !tl_hwnd.is_null() && dc == tl_dc {
-                if let Some((vis_start, vis_scale)) =
+                let vpose = SILENT_VSCROLL_POSE.with(|p| *p.borrow()).or_else(|| {
+                    crate::mods::smooth_timeline::current_vscroll_pose().map(
+                        |(bt, bb, cur, st, sc)| VScrollPose {
+                            band_top: bt,
+                            band_bot: bb,
+                            cur_offset_px: cur,
+                            start_tick: st,
+                            zoom_scale: sc,
+                        },
+                    )
+                });
+                if let Some(vp) = vpose {
+                    let mut rc = RECT::default();
+                    if GetClientRect(tl_hwnd, &mut rc) != 0 {
+                        let vw = (rc.right - rc.left) as f32;
+                        let vh = (rc.bottom - rc.top) as f32;
+                        if vw >= 120.0 && vh >= 80.0 {
+                            let dc11 = com_qi(dc, &IID_ID2D1_DEVICE_CONTEXT);
+                            if !dc11.is_null() {
+                                IN_REPLAY.with(|r| *r.borrow_mut() = true);
+                                PYRAMID.with(|cell| {
+                                    if let Some(pyr) = cell.borrow_mut().as_mut() {
+                                        if !pyr.vtiles.is_empty() {
+                                            draw_vscroll_layers(dc11, pyr, vw, vh, vp);
+                                        }
+                                    }
+                                });
+                                IN_REPLAY.with(|r| *r.borrow_mut() = false);
+                                com_release(dc11);
+                            }
+                        }
+                    }
+                } else if let Some((vis_start, vis_scale)) =
                     crate::mods::smooth_timeline::current_gpu_pose()
                 {
                     let mut rc = RECT::default();
@@ -1749,6 +2244,7 @@ unsafe extern "system" fn hook_DcEndDraw(
                     sb_hole_brush: null_mut(),
                     sb_snap: SbSnap::default(),
                     tiles: Vec::with_capacity(MAX_PYRAMID_TILES),
+                    vtiles: Vec::with_capacity(MAX_VTILES),
                     latest_idx: 0,
                     use_counter: 1,
                 });
@@ -1765,76 +2261,97 @@ unsafe extern "system" fn hook_DcEndDraw(
                     pyr.swapchain = swapchain;
                     swapchain = null_mut();
                 }
-                pyr.use_counter = pyr.use_counter.wrapping_add(1);
-                let is_silent = SILENT_REPLAY_POSE.with(|p| p.borrow().is_some());
-                if !is_silent
-                    && rec.sb_thumb_r > rec.sb_thumb_l + 8.0
-                    && rec.sb_y_bot > rec.sb_y_top + 4.0
-                {
-                    let tl = if rec.sb_track_r > rec.sb_track_l + 60.0 {
-                        rec.sb_track_l
-                    } else {
-                        hw + 2.0
+                if let Some(v_off) = VSCROLL_CAP_OFFSET.get() {
+                    // Silent vertical pre-capture: store directly in vtiles instead of horizontal pyramid!
+                    pyr.insert_vtile(rec.cmd_list, v_off);
+                } else {
+                    pyr.use_counter = pyr.use_counter.wrapping_add(1);
+                    let is_silent = SILENT_REPLAY_POSE.with(|p| p.borrow().is_some());
+                    if !is_silent
+                        && rec.sb_thumb_r > rec.sb_thumb_l + 8.0
+                        && rec.sb_y_bot > rec.sb_y_top + 4.0
+                    {
+                        let tl = if rec.sb_track_r > rec.sb_track_l + 60.0 {
+                            rec.sb_track_l
+                        } else {
+                            hw + 2.0
+                        };
+                        let tr = if rec.sb_track_r > rec.sb_track_l + 60.0 {
+                            rec.sb_track_r
+                        } else {
+                            track_r - 2.0
+                        };
+                        let view_ticks = ((track_r - hw) as f64) * rec.ref_zoom_scale * TICKS_PER_SEC;
+                        pyr.sb_snap = SbSnap {
+                            valid: true,
+                            ref_start_tick: rec.ref_start_tick,
+                            ref_view_ticks: view_ticks,
+                            track_l: tl,
+                            track_r: tr,
+                            thumb_l: rec.sb_thumb_l,
+                            thumb_r: rec.sb_thumb_r,
+                            y_top: rec.sb_y_top,
+                            y_bot: rec.sb_y_bot,
+                        };
+                        if !SB_DIAG_LOGGED.swap(true, Ordering::Relaxed) {
+                            log_line(
+                                "sb_diag",
+                                &format!(
+                                    "Captured native hscrollbar: track=({tl:.1}..{tr:.1}) thumb=({:.1}..{:.1}) y=({:.1}..{:.1})",
+                                    rec.sb_thumb_l, rec.sb_thumb_r, rec.sb_y_top, rec.sb_y_bot
+                                ),
+                            );
+                        }
+                    }
+                    let tile = CachedTile {
+                        cmd_list: rec.cmd_list,
+                        start_tick: rec.ref_start_tick,
+                        end_tick,
+                        zoom_scale: rec.ref_zoom_scale,
+                        header_w: hw,
+                        track_r,
+                        track_b,
+                        view_w: rec.view_w,
+                        view_h: rec.view_h,
+                        last_used: pyr.use_counter,
                     };
-                    let tr = if rec.sb_track_r > rec.sb_track_l + 60.0 {
-                        rec.sb_track_r
-                    } else {
-                        track_r - 2.0
-                    };
-                    let view_ticks = ((track_r - hw) as f64) * rec.ref_zoom_scale * TICKS_PER_SEC;
-                    pyr.sb_snap = SbSnap {
-                        valid: true,
-                        ref_start_tick: rec.ref_start_tick,
-                        ref_view_ticks: view_ticks,
-                        track_l: tl,
-                        track_r: tr,
-                        thumb_l: rec.sb_thumb_l,
-                        thumb_r: rec.sb_thumb_r,
-                        y_top: rec.sb_y_top,
-                        y_bot: rec.sb_y_bot,
-                    };
-                    if !SB_DIAG_LOGGED.swap(true, Ordering::Relaxed) {
+                    pyr.insert_tile(tile);
+                    if first {
                         log_line(
-                            "sb_diag",
+                            "drawbot_display_list",
                             &format!(
-                                "Captured native hscrollbar: track=({tl:.1}..{tr:.1}) thumb=({:.1}..{:.1}) y=({:.1}..{:.1})",
-                                rec.sb_thumb_l, rec.sb_thumb_r, rec.sb_y_top, rec.sb_y_bot
+                                "Captured FIRST GPU ID2D1Bitmap1 tile! (draws={}, ref_scale={:.6}, header_w={:.0})",
+                                rec.draw_calls, rec.ref_zoom_scale, hw
                             ),
                         );
                     }
-                }
-                let tile = CachedTile {
-                    cmd_list: rec.cmd_list,
-                    start_tick: rec.ref_start_tick,
-                    end_tick,
-                    zoom_scale: rec.ref_zoom_scale,
-                    header_w: hw,
-                    track_r,
-                    track_b,
-                    view_w: rec.view_w,
-                    view_h: rec.view_h,
-                    last_used: pyr.use_counter,
-                };
-                pyr.insert_tile(tile);
-                if first {
-                    log_line(
-                        "drawbot_display_list",
-                        &format!(
-                            "Captured FIRST GPU ID2D1Bitmap1 tile! (draws={}, ref_scale={:.6}, header_w={:.0})",
-                            rec.draw_calls, rec.ref_zoom_scale, hw
-                        ),
-                    );
                 }
             });
         }
 
         // Present onto orig_target:
-        // If SILENT_REPLAY_POSE is active, composite our multi-tile pyramid at the smooth animation pose
-        // so there is ZERO 1-frame flash of the pre-captured target frame!
+        // If SILENT_VSCROLL_POSE or SILENT_REPLAY_POSE is active, composite our GPU tiles at the smooth
+        // animation pose so there is ZERO 1-frame flash of the pre-captured target frame!
+        let silent_vpose = SILENT_VSCROLL_POSE.with(|p| *p.borrow());
         let silent_pose = SILENT_REPLAY_POSE.with(|p| *p.borrow());
         let identity = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
         orig_begin(dc);
-        if let Some((pose_tick, pose_scale)) = silent_pose {
+        if let Some(vpose) = silent_vpose {
+            let mut drew_v = false;
+            PYRAMID.with(|cell| {
+                if let Some(pyr) = cell.borrow_mut().as_mut() {
+                    if !pyr.vtiles.is_empty() {
+                        draw_vscroll_layers(dc11, pyr, rec.view_w, rec.view_h, vpose);
+                        drew_v = true;
+                        SILENT_PRESENTED.with(|f| *f.borrow_mut() = true);
+                    }
+                }
+            });
+            if !drew_v && hr_close >= 0 {
+                set_xform(dc11, &identity);
+                draw_img(dc11, rec.cmd_list, null(), null(), 1, 0);
+            }
+        } else if let Some((pose_tick, pose_scale)) = silent_pose {
             let mut drew_pyr = false;
             PYRAMID.with(|cell| {
                 if let Some(pyr) = cell.borrow_mut().as_mut() {

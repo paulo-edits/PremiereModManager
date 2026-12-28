@@ -43,6 +43,10 @@
        - Hooks AOB em `TimelineView::OnCurrentTimeChanged (+0x21F79E40)`, `EditLineTimeIndicator::Draw (+0x220C8610)` e `TimeBarControlAppearance::DrawPlayheadThumb (+0x2364EFF0)` + guarda em `ID2D1RenderTarget::FillRectangle`/`DrawLine` durante `is_capturing_tile()` bloqueando o 2º `FillRect` azul `1×911 px` (`rgb(97,146,239)`) para tiles 100% livres de Playhead, preservando 100% dos números e tracinhos da régua.
        - Corrigido bug de `DUMMY_RECT_GEOM` em render targets offscreen (restaurou 100% dos tracinhos `| ' ' ' ' |` da régua), `hook_RtDrawBitmap` usando tamanho lógico `(logical_w, logical_h)` em até 8 vtables de `ID2D1RenderTarget` (sem bucketing de ícones `≤ 64×32`), e removido override `ALIASED` no `PushAxisAlignedClip`.
        - **Barra de scroll/zoom horizontal (`O━━━━━━━O`) a 144 FPS (`0,37–0,74 ms/frame`)**: captura exata do retângulo nativo (`track=254..3201`, `thumb=1273..1572`, `y=971..984`) direto do D2D, arrasto de barra + bolinhas `O` simétricas sem tremor nem pulos, restauração silenciosa após pré-captura e soltura 1:1.
+     - **Scroll Vertical Smooth a 144 FPS (`Ctrl + Wheel` em Vídeo e Áudio — funcionou de primeira!):**
+       - Hook AOB em `TrackSectionScrollModel::VerticalScroll (+0x2209A990)` + resolução exata da banda vertical via `UI_Node::GetParentRect` (`vtbl[7]`) em `TrackViewArea` (`TimelineView+0x170`) e `section` (validado em runtime: `tv_rc=[0, 60, 3222, 911]`, `sec_rc=[0, 543, 3222, 368]`, `vp_h=368` → `band=(603.0..971.0)` exato no pixel).
+       - Compositor GPU dedicado `VTile` (`MAX_VTILES=6`, máx 2 blits por frame) deslizando juntos Track Headers (`0..hw`) + clips (`hw..track_r`) dentro da banda da seção, mantendo travados régua, divisória Vídeo/Áudio, outra seção e barra inferior, com Playhead 144 FPS ao vivo por cima e pré-captura silenciosa + clamping dinâmico nos limites.
+       - Telemetria real medida na sessão: `Pyramid GPU replay: 0,30–0,73 ms`, `d2d_bitmap_pool: 99,5%` (`11.500/11.561`), `BrushCache: 99,2%`, `RectInRegion: 97,9%`, `OnCurrentTimeChanged: 58,9–59,0 Hz` (`17,0 ms`).
    - **Módulos ativos em `pmm_config.ini`:** `redraw_coalescer`, `display_cache`, `text_layout_cache`, `d2d_bitmap_pool`, `drawbot_accel`, `drawbot_display_list`, `smooth_timeline` (`gpu_timeline = false`, `stack_profiler = false`).
 
 2. **`main`** (`214816b`)
@@ -124,10 +128,8 @@
 **Objetivo claro do usuário:** levar **aquela mesma sensação de animação smooth elegante a 144 FPS** (igual ao `Alt+Scroll` e `Shift+Scroll`) para **todas as interações da timeline** — sem regredir a estabilidade do `e41a20f`!
 
 1. ~~**Passo 1 — Finalizar centralização exata do Zoom pelo Teclado + Playhead 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
-2. ~~**Passo 3 (antecipado) — Scrollbar Horizontal & Bolinhas `O` de Zoom a 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
-3. **Próximo Passo — Scroll Vertical Smooth a 144 FPS (`Ctrl + Wheel` nas tracks `V1..V14` e `A1..A11`):**
-   - Já temos o disassembly completo de `TrackSectionScrollModel::VerticalScroll (+0x2209A990)` (`+0xF0` viewport_h, `+0x104` scroll_pos, `+0x108` content_h, `delta = ±17 px`, retorna `u8`).
-   - Capturar a faixa exata `[band_top, band_bottom]` (respeitando Vídeo e Áudio 100% independentes + Track Headers deslizando juntos) e animar a 144 FPS com a mesma curva exponencial suave + pré-captura vertical silenciosa!
+2. ~~**Passo 2 — Scrollbar Horizontal & Bolinhas `O` de Zoom a 144 FPS**~~ ✅ **CONCLUÍDO & VALIDADO!**
+3. ~~**Passo 3 — Scroll Vertical Smooth a 144 FPS (`Ctrl + Wheel` nas tracks `V1..V14` e `A1..A11`)**~~ ✅ **CONCLUÍDO & VALIDADO!**
 4. **Passo Final — Promoção & Polimento pro dia a dia:**
+   - Adicionar modo `--watch` / auto-attach no `pmm.exe` (para anexar automaticamente sempre que o Premiere abrir, sem re-injetar no mesmo PID).
    - Promover `exp/drawbot-display-list` para `main`.
-   - Adicionar modo `--watch` / auto-attach no `pmm.exe` (para anexar automaticamente sempre que o Premiere abrir).
