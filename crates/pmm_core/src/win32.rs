@@ -302,11 +302,22 @@ pub struct SIZE {
     pub cy: LONG,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct RGNDATAHEADER {
+    pub dwSize: DWORD,
+    pub iType: DWORD,
+    pub nCount: DWORD,
+    pub nRgnSize: DWORD,
+    pub rcBound: RECT,
+}
+
 #[link(name = "gdi32")]
 extern "system" {
     pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
     pub fn DeleteDC(hdc: HDC) -> BOOL;
     pub fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN;
+    pub fn GetRegionData(hrgn: HRGN, nCount: DWORD, lpRgnData: *mut c_void) -> DWORD;
     pub fn CreateDIBSection(
         hdc: HDC,
         pbmi: *const BITMAPINFO,

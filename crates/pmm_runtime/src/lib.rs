@@ -148,6 +148,7 @@ unsafe extern "system" fn hook_EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> B
         return ret;
     }
     mods::drawbot_display_list::on_end_paint();
+    mods::drawbot_accel::clear_region_cache();
     mods::gpu_timeline::on_end_paint(hwnd);
     mods::stack_profiler::IN_PAINT.store(false, Ordering::Relaxed);
     mods::stack_profiler::CURRENT_PAINT_START_QPC.store(0, Ordering::Relaxed);

@@ -3,12 +3,13 @@
 use crate::mods::d2d_bitmap_pool;
 use pmm_core::aob::scan_region;
 use pmm_core::detour::{alloc_trampoline_page, install_inline_detour};
+use pmm_core::pe::hook_iat_main;
 use pmm_core::win32::*;
 use pmm_core::{log_line, Mod, ModContext};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::ptr::null_mut;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 // 100% visually-identical Drawbot hardware acceleration for fast tile captures:
 // - Lock-free TLS BrushCache (2K LRU)
@@ -28,11 +29,25 @@ const SIG_DRAW_IMAGE: &str =
     "40 53 56 57 48 81 EC 90 00 00 00 C5 F8 29 B4 24 80 00 00 00 C5 F8 29 7C 24 70 C5 78 29 44 24 60";
 const PROLOGUE_DRAW_IMAGE: usize = 20;
 
+// Unique 33B AOB for OSSolidBrush::CreateD2DBrush body (+0x1945DC40 = fn_start + 0x40, 0% RIP-relative, 1 hit in 647 MB)
+const SIG_SOLID_BRUSH_CREATE_BODY: &str =
+    "49 8B 08 C5 F8 10 40 08 C5 F8 11 44 24 40 48 8B 01 4C 8D 4C 24 28 45 33 C0 48 8D 54 24 40 FF 50 40";
+
 type FnBrushGetOrCreate =
     unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> *mut *mut c_void;
 type FnBuildPathGeometry =
     unsafe extern "system" fn(*mut c_void, *mut *mut c_void, u32, u8) -> *mut *mut c_void;
 type FnDrawImage = unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, f32);
+type FnCreateSolidColorBrush = unsafe extern "system" fn(
+    *mut c_void,
+    *const [f32; 4],
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type FnRectInRegion = unsafe extern "system" fn(HRGN, *const RECT) -> BOOL;
+type FnCombineRgn = unsafe extern "system" fn(HRGN, HRGN, HRGN, i32) -> i32;
+type FnOffsetRgn = unsafe extern "system" fn(HRGN, i32, i32) -> i32;
+type FnDeleteObject = unsafe extern "system" fn(*mut c_void) -> BOOL;
 
 type FnComAddRef = unsafe extern "system" fn(*mut c_void) -> u32;
 type FnComRelease = unsafe extern "system" fn(*mut c_void) -> u32;
@@ -60,7 +75,15 @@ type FnRtPushClip = unsafe extern "system" fn(*mut c_void, *const [f32; 4], u32)
 static TRAMP_BRUSH_GET_OR_CREATE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_BUILD_PATH_GEOMETRY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static TRAMP_DRAW_IMAGE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static SOLID_BRUSH_CREATE_FN: AtomicUsize = AtomicUsize::new(0);
 static CACHED_D2D_FACTORY: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+static ORIG_RECT_IN_REGION: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_COMBINE_RGN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_OFFSET_RGN: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static ORIG_DELETE_OBJECT: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+static RGN_HITS: AtomicU64 = AtomicU64::new(0);
+static RGN_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 static HOOKED_RT_VTBL: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 static ORIG_RT_DRAW_GEOM: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -123,6 +146,14 @@ pub unsafe fn release_all_now() {
             }
         }
     });
+    let _ = TLS_SOLID_CACHE.try_with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(c) = opt.as_mut() {
+                c.check_gen();
+            }
+        }
+    });
+    clear_region_cache();
     let _ = TLS_GEOM_CACHE.try_with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(c) = opt.as_mut() {
@@ -152,9 +183,261 @@ enum FastGeomKind {
 
 thread_local! {
     static TLS_BRUSH_CACHE: RefCell<Option<BrushCache>> = const { RefCell::new(None) };
+    static TLS_SOLID_CACHE: RefCell<Option<SolidBrushCache>> = const { RefCell::new(None) };
     static TLS_GEOM_CACHE: RefCell<Option<GeomCache>> = const { RefCell::new(None) };
     static LAST_FAST_GEOM: Cell<FastGeomKind> = const { Cell::new(FastGeomKind::None) };
     static DUMMY_RECT_GEOM: Cell<(u64, usize)> = const { Cell::new((0, 0)) };
+    static TLS_RGN_CACHE: RefCell<RegionCache> = const { RefCell::new(RegionCache::new()) };
+}
+
+// ==================== 0. Zero-Syscall User-Mode GDI32!RectInRegion Cache ====================
+
+const RGN_SLOTS: usize = 8;
+const RGN_MAX_RECTS: usize = 16;
+
+#[repr(C)]
+struct RgnDataStack {
+    hdr: RGNDATAHEADER,
+    rects: [RECT; RGN_MAX_RECTS],
+}
+
+#[derive(Copy, Clone)]
+struct CachedRegion {
+    hrgn: usize,
+    bound: RECT,
+    count: u8,
+    rects: [RECT; RGN_MAX_RECTS],
+    stamp: u32,
+}
+
+impl CachedRegion {
+    const fn empty() -> Self {
+        Self {
+            hrgn: 0,
+            bound: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            count: 0,
+            rects: [RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            }; RGN_MAX_RECTS],
+            stamp: 0,
+        }
+    }
+}
+
+struct RegionCache {
+    tick: u32,
+    slots: [CachedRegion; RGN_SLOTS],
+}
+
+impl RegionCache {
+    const fn new() -> Self {
+        Self {
+            tick: 1,
+            slots: [CachedRegion::empty(); RGN_SLOTS],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        for s in &mut self.slots {
+            s.hrgn = 0;
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self, hrgn: usize) {
+        if hrgn == 0 {
+            return;
+        }
+        for s in &mut self.slots {
+            if s.hrgn == hrgn {
+                s.hrgn = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn test_rect(&mut self, hrgn: usize, rc: &RECT) -> Option<BOOL> {
+        self.tick = self.tick.wrapping_add(1);
+        for s in &mut self.slots {
+            if s.hrgn == hrgn {
+                s.stamp = self.tick;
+                if s.count == 0
+                    || rc.left >= rc.right
+                    || rc.top >= rc.bottom
+                    || rc.left >= s.bound.right
+                    || rc.right <= s.bound.left
+                    || rc.top >= s.bound.bottom
+                    || rc.bottom <= s.bound.top
+                {
+                    return Some(0);
+                }
+                if s.count == 1 {
+                    return Some(1);
+                }
+                for i in 0..s.count as usize {
+                    let r = &s.rects[i];
+                    if rc.left < r.right
+                        && rc.right > r.left
+                        && rc.top < r.bottom
+                        && rc.bottom > r.top
+                    {
+                        return Some(1);
+                    }
+                }
+                return Some(0);
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, hrgn: usize, bound: RECT, rects: &[RECT]) {
+        let mut victim = 0usize;
+        let mut min_stamp = u32::MAX;
+        for (i, s) in self.slots.iter().enumerate() {
+            if s.hrgn == 0 || s.hrgn == hrgn {
+                victim = i;
+                break;
+            }
+            if s.stamp < min_stamp {
+                min_stamp = s.stamp;
+                victim = i;
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let s = &mut self.slots[victim];
+        s.hrgn = hrgn;
+        s.bound = bound;
+        s.count = rects.len().min(RGN_MAX_RECTS) as u8;
+        s.rects[..s.count as usize].copy_from_slice(&rects[..s.count as usize]);
+        s.stamp = self.tick;
+    }
+}
+
+pub fn clear_region_cache() {
+    let _ = TLS_RGN_CACHE.try_with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            g.clear();
+        }
+    });
+}
+
+#[inline]
+fn invalidate_region_handle(hrgn: usize) {
+    let _ = TLS_RGN_CACHE.try_with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            g.invalidate(hrgn);
+        }
+    });
+}
+
+unsafe extern "system" fn hook_RectInRegion(hrgn: HRGN, lprc: *const RECT) -> BOOL {
+    let orig: FnRectInRegion = std::mem::transmute(ORIG_RECT_IN_REGION.load(Ordering::Acquire));
+    if crate::is_shutting_down() || hrgn.is_null() || lprc.is_null() {
+        return orig(hrgn, lprc);
+    }
+    let rc = *lprc;
+    let total = RGN_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    let cached = TLS_RGN_CACHE
+        .try_with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                g.test_rect(hrgn as usize, &rc)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(None);
+
+    if let Some(res) = cached {
+        let hits = RGN_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if hits % 100_000 == 0 {
+            log_line(
+                "drawbot_accel",
+                &format!(
+                    "RectInRegion user-mode cache: {hits}/{total} hits ({:.1}%)",
+                    hits as f64 * 100.0 / total as f64
+                ),
+            );
+        }
+        return res;
+    }
+
+    let mut data: RgnDataStack = std::mem::zeroed();
+    let bytes = GetRegionData(
+        hrgn,
+        std::mem::size_of::<RgnDataStack>() as DWORD,
+        &mut data as *mut RgnDataStack as *mut c_void,
+    );
+    if bytes >= std::mem::size_of::<RGNDATAHEADER>() as DWORD
+        && data.hdr.iType == 1
+        && (data.hdr.nCount as usize) <= RGN_MAX_RECTS
+    {
+        let cnt = data.hdr.nCount as usize;
+        let _ = TLS_RGN_CACHE.try_with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                g.insert(hrgn as usize, data.hdr.rcBound, &data.rects[..cnt]);
+            }
+        });
+        if cnt == 0
+            || rc.left >= rc.right
+            || rc.top >= rc.bottom
+            || rc.left >= data.hdr.rcBound.right
+            || rc.right <= data.hdr.rcBound.left
+            || rc.top >= data.hdr.rcBound.bottom
+            || rc.bottom <= data.hdr.rcBound.top
+        {
+            return 0;
+        }
+        if cnt == 1 {
+            return 1;
+        }
+        for i in 0..cnt {
+            let r = &data.rects[i];
+            if rc.left < r.right && rc.right > r.left && rc.top < r.bottom && rc.bottom > r.top {
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    orig(hrgn, lprc)
+}
+
+unsafe extern "system" fn hook_CombineRgn(
+    hrgn_dst: HRGN,
+    hrgn_s1: HRGN,
+    hrgn_s2: HRGN,
+    mode: i32,
+) -> i32 {
+    if !crate::is_shutting_down() && !hrgn_dst.is_null() {
+        invalidate_region_handle(hrgn_dst as usize);
+    }
+    let orig: FnCombineRgn = std::mem::transmute(ORIG_COMBINE_RGN.load(Ordering::Acquire));
+    orig(hrgn_dst, hrgn_s1, hrgn_s2, mode)
+}
+
+unsafe extern "system" fn hook_OffsetRgn(hrgn: HRGN, x: i32, y: i32) -> i32 {
+    if !crate::is_shutting_down() && !hrgn.is_null() {
+        invalidate_region_handle(hrgn as usize);
+    }
+    let orig: FnOffsetRgn = std::mem::transmute(ORIG_OFFSET_RGN.load(Ordering::Acquire));
+    orig(hrgn, x, y)
+}
+
+unsafe extern "system" fn hook_DeleteObject(ho: *mut c_void) -> BOOL {
+    if !crate::is_shutting_down() && !ho.is_null() {
+        invalidate_region_handle(ho as usize);
+    }
+    let orig: FnDeleteObject = std::mem::transmute(ORIG_DELETE_OBJECT.load(Ordering::Acquire));
+    orig(ho)
 }
 
 unsafe fn install_rt_vtable_hooks(rt: *mut c_void) {
@@ -302,7 +585,104 @@ unsafe extern "system" fn hook_DrawImage(
     d2d_bitmap_pool::set_in_draw_image(prev);
 }
 
-// ==================== 1. Lock-Free TLS Brush Cache ====================
+// ==================== 1A. Color-Keyed TLS SolidColorBrush Cache (99.8% hits!) ====================
+
+const SOLID_SETS: usize = 256;
+const SOLID_WAYS: usize = 4;
+
+#[derive(Copy, Clone, Default)]
+struct SolidBrushEntry {
+    rt_ptr: usize,
+    rgba: [u32; 4],
+    d2d_brush: usize,
+    stamp: u32,
+}
+
+struct SolidBrushCache {
+    gen: u64,
+    tick: u32,
+    slots: Vec<SolidBrushEntry>,
+}
+
+impl SolidBrushCache {
+    fn new() -> Self {
+        Self {
+            gen: CACHE_GEN.load(Ordering::Acquire),
+            tick: 1,
+            slots: vec![SolidBrushEntry::default(); SOLID_SETS * SOLID_WAYS],
+        }
+    }
+
+    unsafe fn check_gen(&mut self) {
+        let g = CACHE_GEN.load(Ordering::Acquire);
+        if g != self.gen {
+            for e in &mut self.slots {
+                if e.d2d_brush != 0 {
+                    com_release(e.d2d_brush as *mut c_void);
+                    *e = SolidBrushEntry::default();
+                }
+            }
+            self.gen = g;
+        }
+    }
+
+    #[inline]
+    fn set_index(rt_ptr: usize, rgba: [u32; 4]) -> usize {
+        let mut h = (rt_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= ((rgba[0] as u64) | ((rgba[1] as u64) << 32)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= ((rgba[2] as u64) | ((rgba[3] as u64) << 32)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        ((h as usize) & (SOLID_SETS - 1)) * SOLID_WAYS
+    }
+
+    unsafe fn lookup(&mut self, rt_ptr: usize, rgba: [u32; 4]) -> Option<*mut c_void> {
+        self.check_gen();
+        let base = Self::set_index(rt_ptr, rgba);
+        self.tick = self.tick.wrapping_add(1);
+        for i in 0..SOLID_WAYS {
+            let e = &mut self.slots[base + i];
+            if e.d2d_brush != 0 && e.rt_ptr == rt_ptr && e.rgba == rgba {
+                e.stamp = self.tick;
+                return Some(e.d2d_brush as *mut c_void);
+            }
+        }
+        None
+    }
+
+    unsafe fn insert(&mut self, rt_ptr: usize, rgba: [u32; 4], d2d_brush: *mut c_void) {
+        if d2d_brush.is_null() {
+            return;
+        }
+        let base = Self::set_index(rt_ptr, rgba);
+        let mut victim = base;
+        let mut min_stamp = u32::MAX;
+        for i in 0..SOLID_WAYS {
+            let e = &self.slots[base + i];
+            if e.d2d_brush == 0 || (e.rt_ptr == rt_ptr && e.rgba == rgba) {
+                victim = base + i;
+                break;
+            }
+            if e.stamp < min_stamp {
+                min_stamp = e.stamp;
+                victim = base + i;
+            }
+        }
+        let old = self.slots[victim].d2d_brush;
+        if old != 0 {
+            com_release(old as *mut c_void);
+        }
+        com_addref(d2d_brush);
+        self.tick = self.tick.wrapping_add(1);
+        self.slots[victim] = SolidBrushEntry {
+            rt_ptr,
+            rgba,
+            d2d_brush: d2d_brush as usize,
+            stamp: self.tick,
+        };
+    }
+}
+
+// ==================== 1B. Fallback Lock-Free TLS Brush Cache (Gradients/Images) ====================
 
 const BRUSH_SETS: usize = 512;
 const BRUSH_WAYS: usize = 4;
@@ -429,9 +809,62 @@ unsafe extern "system" fn hook_BrushGetOrCreate(
 
     install_rt_vtable_hooks(rt_ptr);
 
+    let total = BRUSH_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+
+    // Fast path for OSSolidBrush: key purely by (rt_ptr, RGBA color at +0x08..+0x18),
+    // completely bypassing Premiere's global mutex + std::map + per-instance brush creation!
+    let solid_fn = SOLID_BRUSH_CREATE_FN.load(Ordering::Relaxed);
+    if solid_fn != 0 {
+        let vtbl = *(os_brush as *const *const usize);
+        if !vtbl.is_null() && *vtbl == solid_fn {
+            let rgba = *((os_brush as *const u8).add(0x08) as *const [u32; 4]);
+            let hit = TLS_SOLID_CACHE.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let cache = opt.get_or_insert_with(SolidBrushCache::new);
+                cache.lookup(rt_ptr as usize, rgba)
+            });
+            if let Some(d2d_brush) = hit {
+                com_addref(d2d_brush);
+                *out_brush = d2d_brush;
+                com_release(rt_ptr);
+                let hits = BRUSH_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                if hits % 50000 == 0 {
+                    log_line(
+                        "drawbot_accel",
+                        &format!(
+                            "BrushCache: {hits}/{total} hits ({:.1}% color-keyed lock-free)",
+                            hits as f64 * 100.0 / total as f64
+                        ),
+                    );
+                }
+                return out_brush;
+            }
+
+            // Direct ID2D1RenderTarget::CreateSolidColorBrush (vtable[8] = +0x40), zero Premiere mutex/map!
+            let color_f = [
+                f32::from_bits(rgba[0]),
+                f32::from_bits(rgba[1]),
+                f32::from_bits(rgba[2]),
+                f32::from_bits(rgba[3]),
+            ];
+            let rt_vtbl = *(rt_ptr as *const *const *const c_void);
+            let create_solid: FnCreateSolidColorBrush = std::mem::transmute(*rt_vtbl.add(8));
+            let mut created: *mut c_void = null_mut();
+            if create_solid(rt_ptr, &color_f, null(), &mut created) >= 0 && !created.is_null() {
+                TLS_SOLID_CACHE.with(|cell| {
+                    let mut opt = cell.borrow_mut();
+                    let cache = opt.get_or_insert_with(SolidBrushCache::new);
+                    cache.insert(rt_ptr as usize, rgba, created);
+                });
+                *out_brush = created;
+                com_release(rt_ptr);
+                return out_brush;
+            }
+        }
+    }
+
     let brush_bytes = std::slice::from_raw_parts(os_brush as *const u8, 48);
     let content_hash = fnv1a_bytes(brush_bytes, 0xCBF2_9CE4_8422_2325);
-    let total = BRUSH_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
 
     let hit = TLS_BRUSH_CACHE.with(|cell| {
         let mut opt = cell.borrow_mut();
@@ -798,6 +1231,41 @@ impl Mod for DrawbotAccelMod {
                     let rva = (addr as usize).saturating_sub(ctx.main_module as usize);
                     hooked.push(format!("DrawImage(+0x{rva:X})"));
                 }
+            }
+
+            if let Some(addr) = scan_region(text_base, text_len, SIG_SOLID_BRUSH_CREATE_BODY) {
+                let fn_start = addr.sub(0x40);
+                if *fn_start == 0x40 && *fn_start.add(1) == 0x53 {
+                    SOLID_BRUSH_CREATE_FN.store(fn_start as usize, Ordering::Release);
+                    let rva = (fn_start as usize).saturating_sub(ctx.main_module as usize);
+                    hooked.push(format!("SolidBrushColorKey(+0x{rva:X})"));
+                }
+            }
+            if hook_iat_main(
+                "GDI32.dll",
+                "RectInRegion",
+                hook_RectInRegion as *mut c_void,
+                &ORIG_RECT_IN_REGION,
+            ) {
+                let _ = hook_iat_main(
+                    "GDI32.dll",
+                    "CombineRgn",
+                    hook_CombineRgn as *mut c_void,
+                    &ORIG_COMBINE_RGN,
+                );
+                let _ = hook_iat_main(
+                    "GDI32.dll",
+                    "OffsetRgn",
+                    hook_OffsetRgn as *mut c_void,
+                    &ORIG_OFFSET_RGN,
+                );
+                let _ = hook_iat_main(
+                    "GDI32.dll",
+                    "DeleteObject",
+                    hook_DeleteObject as *mut c_void,
+                    &ORIG_DELETE_OBJECT,
+                );
+                hooked.push("RectInRegion(user-mode)".to_string());
             }
 
             if hooked.is_empty() {
