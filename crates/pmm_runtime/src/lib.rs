@@ -395,11 +395,13 @@ unsafe fn bootstrap(dll_mod: HMODULE) {
     );
 
     let cfg = Config::load(&base_dir.join("pmm_config.ini"));
-    // If mods/timeline_tweaks/mod.json exists, let its enabled flag & settings drive built-in TimelineTweaks!
-    let tt_manifest = pmm_core::manifest::ModManifest::load(
-        &base_dir.join("mods").join("timeline_tweaks").join("mod.json"),
-    )
-    .ok();
+    // If mods/timeline_tweaks/mod.json exists (or user override in data_dir), let its enabled flag & settings drive built-in TimelineTweaks!
+    let data_dir = pmm_core::data_dir().cloned().unwrap_or_else(|| base_dir.clone());
+    let tt_override = data_dir.join("mods").join("timeline_tweaks").join("mod.json");
+    let tt_base = base_dir.join("mods").join("timeline_tweaks").join("mod.json");
+    let tt_manifest = pmm_core::manifest::ModManifest::load(&tt_override)
+        .or_else(|_| pmm_core::manifest::ModManifest::load(&tt_base))
+        .ok();
     let main_mod = GetModuleHandleW(null()) as *const u8;
     let ctx = ModContext {
         dll_module: dll_mod,

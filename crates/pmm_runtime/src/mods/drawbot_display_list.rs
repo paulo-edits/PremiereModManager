@@ -740,8 +740,9 @@ pub fn observe_tile_bottom_rect(sx0: f32, sy0: f32, sx1: f32, sy1: f32, col: [f3
             return;
         }
         let max_track = (vw - hw).max(100.0);
-        // Track trough: wide dark bar spanning >= 70% of track width
-        if w >= max_track * 0.70 && col[0] < 0.20 && col[1] < 0.22 && col[2] < 0.30 {
+        let lum = 0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2];
+        // Track trough: wide dark bar spanning >= 70% of track width (works for any theme hue)
+        if w >= max_track * 0.70 && lum < 0.38 {
             if w > (rec.sb_track_r - rec.sb_track_l) {
                 rec.sb_track_l = sx0;
                 rec.sb_track_r = sx1;
@@ -750,12 +751,8 @@ pub fn observe_tile_bottom_rect(sx0: f32, sy0: f32, sx1: f32, sy1: f32, col: [f3
             }
             return;
         }
-        // Thumb pill: neutral grey (r≈g≈b in 0.20..0.65)
-        let is_neutral_grey = (col[0] - col[1]).abs() < 0.06
-            && (col[1] - col[2]).abs() < 0.06
-            && col[0] >= 0.20
-            && col[0] <= 0.65;
-        if is_neutral_grey && w >= 12.0 && w < max_track * 0.995 {
+        // Thumb pill: visible bar spanning less than the full track (works for neutral grey or tinted themes)
+        if lum >= 0.18 && lum <= 0.85 && w >= 12.0 && w < max_track * 0.995 {
             if w > (rec.sb_thumb_r - rec.sb_thumb_l) {
                 rec.sb_thumb_l = sx0;
                 rec.sb_thumb_r = sx1;
@@ -766,6 +763,18 @@ pub fn observe_tile_bottom_rect(sx0: f32, sy0: f32, sx1: f32, sy1: f32, col: [f3
             }
         }
     });
+}
+
+/// Updates the live Playhead overlay color & top Y coordinate dynamically to match the user's theme.
+#[inline]
+pub fn set_playhead_theme_color(rgba: [f32; 4], top_y: f32) {
+    PLAYHEAD_COLOR_R.store(rgba[0].to_bits(), Ordering::Relaxed);
+    PLAYHEAD_COLOR_G.store(rgba[1].to_bits(), Ordering::Relaxed);
+    PLAYHEAD_COLOR_B.store(rgba[2].to_bits(), Ordering::Relaxed);
+    PLAYHEAD_COLOR_A.store(rgba[3].to_bits(), Ordering::Relaxed);
+    if top_y >= TOP_BAR_H && top_y < 140.0 {
+        PLAYHEAD_LINE_TOP_Y.store(top_y.to_bits(), Ordering::Relaxed);
+    }
 }
 
 /// Returns the latest exact Playhead tick (`CTI`) if known.
@@ -1143,7 +1152,7 @@ pub fn compute_silent_precapture(
     let elapsed_ms = (now_qpc.saturating_sub(LAST_PRECAP_QPC.load(Ordering::Relaxed)) as u128
         * 1000)
         / (freq.max(1) as u128);
-    if elapsed_ms < 45 {
+    if elapsed_ms < 30 {
         return None;
     }
 
@@ -1769,7 +1778,9 @@ unsafe fn draw_pyramid_layers(
     let end_tick = start_tick + ((track_r - hw) as f64) * ticks_per_px;
     let mid_tick = (start_tick + end_tick) * 0.5;
 
-    // 1. Pick SINGLE sharpest foreground tile overlapping the viewport (closest zoom_scale, preferring center coverage)
+    // 1. Pick SINGLE best tile overlapping the viewport.
+    // Strongly prefer a tile that covers the ENTIRE viewport [start_tick .. end_tick] seamlessly
+    // so we NEVER stitch two tiles with mismatched zoom scales or duplicated pinned clip labels!
     let mut best_fg: Option<(usize, f64)> = None;
     for (idx, t) in pyr.tiles.iter().enumerate() {
         if t.end_tick <= start_tick || t.start_tick >= end_tick {
@@ -1780,8 +1791,17 @@ unsafe fn draw_pyramid_layers(
             continue;
         }
         let log_err = scale_x.ln().abs();
+        let covers_full = t.start_tick <= start_tick + ticks_per_px * 2.0
+            && t.end_tick >= end_tick - ticks_per_px * 2.0;
         let covers_mid = t.start_tick <= mid_tick && t.end_tick >= mid_tick;
-        let score = log_err + if covers_mid { 0.0 } else { 1.5 };
+        let cov_penalty = if covers_full && scale_x >= 0.25 && scale_x <= 4.0 {
+            0.0
+        } else if covers_mid {
+            1.2
+        } else {
+            2.5
+        };
+        let score = log_err + cov_penalty;
         if best_fg.map_or(true, |(_, bs)| score < bs) {
             best_fg = Some((idx, score));
         }
@@ -1829,7 +1849,10 @@ unsafe fn draw_pyramid_layers(
         // Draw foreground tile ONCE in [fg_x0 .. fg_x1]
         draw_tile_in_strip(&mut pyr.tiles[fg_idx], fg_x0, fg_x1);
 
-        // If left strip [hw .. fg_x0] is uncovered, pick SINGLE best filler tile for left strip ONLY!
+        let fg_scale = pyr.tiles[fg_idx].zoom_scale;
+
+        // If left strip [hw .. fg_x0] is uncovered, only stitch a filler tile whose zoom_scale
+        // matches closely (prevents harsh vertical seams & duplicated pinned clip labels!).
         if fg_x0 > hw + 1.0 {
             let gap_end_tick = start_tick + ((fg_x0 - hw) as f64) * ticks_per_px;
             let mut best_l: Option<(usize, f64)> = None;
@@ -1837,10 +1860,11 @@ unsafe fn draw_pyramid_layers(
                 if idx == fg_idx || t.end_tick <= start_tick || t.start_tick >= gap_end_tick {
                     continue;
                 }
-                let scale_x = t.zoom_scale / zoom_scale;
-                if scale_x < 0.06 || scale_x > 16.0 {
+                let rel_scale = t.zoom_scale / fg_scale;
+                if rel_scale < 0.85 || rel_scale > 1.18 {
                     continue;
                 }
+                let scale_x = t.zoom_scale / zoom_scale;
                 let cov = (t.end_tick.min(gap_end_tick) - t.start_tick.max(start_tick))
                     / (gap_end_tick - start_tick).max(1.0);
                 let score = cov * 4.0 - scale_x.ln().abs() * 3.0;
@@ -1853,7 +1877,7 @@ unsafe fn draw_pyramid_layers(
             }
         }
 
-        // If right strip [fg_x1 .. track_r] is uncovered, pick SINGLE best filler tile for right strip ONLY!
+        // If right strip [fg_x1 .. track_r] is uncovered, only stitch a same-zoom filler tile!
         if fg_x1 < track_r - 1.0 {
             let gap_start_tick = start_tick + ((fg_x1 - hw) as f64) * ticks_per_px;
             let mut best_r: Option<(usize, f64)> = None;
@@ -1861,10 +1885,11 @@ unsafe fn draw_pyramid_layers(
                 if idx == fg_idx || t.end_tick <= gap_start_tick || t.start_tick >= end_tick {
                     continue;
                 }
-                let scale_x = t.zoom_scale / zoom_scale;
-                if scale_x < 0.06 || scale_x > 16.0 {
+                let rel_scale = t.zoom_scale / fg_scale;
+                if rel_scale < 0.85 || rel_scale > 1.18 {
                     continue;
                 }
+                let scale_x = t.zoom_scale / zoom_scale;
                 let cov = (t.end_tick.min(end_tick) - t.start_tick.max(gap_start_tick))
                     / (end_tick - gap_start_tick).max(1.0);
                 let score = cov * 4.0 - scale_x.ln().abs() * 3.0;
@@ -1944,8 +1969,13 @@ unsafe fn draw_live_playhead(
         }
     }
     if pyr.playhead_cap_brush.is_null() {
-        // Native Premiere CTI pentagon blue: rgb(34, 136, 241)
-        let cap_col = [0.133f32, 0.533, 0.945, 1.0];
+        // Match the detected theme Playhead color (blue, pink, etc.) so custom themes never clash
+        let cap_col = [
+            f32::from_bits(rgba_bits[0]),
+            f32::from_bits(rgba_bits[1]),
+            f32::from_bits(rgba_bits[2]),
+            f32::from_bits(rgba_bits[3]),
+        ];
         let mut cb: *mut c_void = null_mut();
         if create_brush(dc11, &cap_col, null(), &mut cb) >= 0 && !cb.is_null() {
             pyr.playhead_cap_brush = cb;

@@ -634,17 +634,26 @@ unsafe fn check_tile_vertical_playhead_line(
     }
     if w <= 3.0 && h >= 180.0 {
         let col = query_solid_brush_rgba(brush);
-        let is_blue_playhead = col.map_or(false, |c| c[2] > c[0] + 0.12 && c[2] > 0.40);
+        let is_playhead_line = col.map_or(false, |c| {
+            let mx = c[0].max(c[1]).max(c[2]);
+            let mn = c[0].min(c[1]).min(c[2]);
+            let chroma = mx - mn;
+            // Theme-agnostic accent vertical line (catches blue, pink, cyan, amber, etc.)
+            c[3] > 0.5 && mx > 0.45 && chroma > 0.12
+        });
         let n = TILE_VLINE_LOGS.fetch_add(1, Ordering::Relaxed);
         if n < 12 {
             log_line(
                 "playhead_diag",
                 &format!(
-                    "Tile {kind} vline #{n}: scr=({sx0:.1},{sy0:.1})..({sx1:.1},{sy1:.1}) wh=({w:.1}x{h:.1}) col={col:?} block={is_blue_playhead}"
+                    "Tile {kind} vline #{n}: scr=({sx0:.1},{sy0:.1})..({sx1:.1},{sy1:.1}) wh=({w:.1}x{h:.1}) col={col:?} block={is_playhead_line}"
                 ),
             );
         }
-        if is_blue_playhead {
+        if is_playhead_line {
+            if let Some(c) = col {
+                drawbot_display_list::set_playhead_theme_color(c, min_y);
+            }
             let b = TILE_VLINE_BLOCKED.fetch_add(1, Ordering::Relaxed) + 1;
             if b == 1 || b % 50 == 0 {
                 log_line(
